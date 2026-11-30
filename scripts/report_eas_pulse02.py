@@ -17,7 +17,7 @@ LABELS = {**figures.ORIGINS, ORIGIN:"2% introgression"}
 
 
 def read_arm(raw, window, strength):
-    selected = window in figures.WINDOWS
+    selected = window in prior.previous.WINDOWS
     name = figures.key(ORIGIN,window,strength) if selected else window
     years = np.arange(50000,-1,-25)
     start,end = figures.WINDOWS.get(window,(50,0))
@@ -93,6 +93,27 @@ def prepare(raw,workers):
         p:base.sha(OUT/p) for p in ("mass.npz","trajectories.npz","simulation_manifest.json")}))
 
 
+def window_rates(window,strengths,bank,selected):
+    """Count one call per history at any cutoff inside the treatment window."""
+    low,high=prior.previous.WINDOWS[window]
+    reference=bank["reference"]
+    p_null=prior.previous.rank_p(reference,bank["test"])
+    rows=[]
+    nulls=[]
+    for alpha in (.05,.01):
+        fp=int((p_null[:,low-1:high]<alpha).any(axis=1).sum())
+        nulls.append(dict(origin=ORIGIN,window=window,alpha=alpha,fp=fp,n=100,fpr=fp/100))
+        for s in strengths:
+            k=figures.key(ORIGIN,window,s)
+            p=prior.previous.rank_p(reference,selected[k])
+            called=(p[:,low-1:high]<alpha).any(axis=1)
+            fixed=selected[k+"_fixed"]
+            rows.append(dict(origin=ORIGIN,window=window,s=s,alpha=alpha,tp=int(called.sum()),n=100,
+                             tpr=called.mean(),fixed=int(fixed.sum()),fixed_calls=int(called[fixed].sum()),
+                             fp=fp,neutral_n=100,fpr=fp/100))
+    return rows,nulls
+
+
 def report(workers):
     meta=base.read(OUT/"inputs.json")
     for path,digest in meta["hashes"].items():
@@ -102,21 +123,10 @@ def report(workers):
     rows=[]
     nulls=[]
     with np.load(OUT/"mass.npz") as data:
-        reference=data["reference"]
-        p_null=prior.previous.rank_p(reference,data["test"])
         for window in figures.WINDOWS:
-            low,high=prior.previous.WINDOWS[window]
-            for alpha in (.05,.01):
-                fp=int((p_null[:,low-1:high]<alpha).any(axis=1).sum())
-                nulls.append(dict(origin=ORIGIN,window=window,alpha=alpha,fp=fp,n=100,fpr=fp/100))
-                for s in strengths:
-                    k=figures.key(ORIGIN,window,s)
-                    p=prior.previous.rank_p(reference,data[k])
-                    called=(p[:,low-1:high]<alpha).any(axis=1)
-                    fixed=data[k+"_fixed"]
-                    rows.append(dict(origin=ORIGIN,window=window,s=s,alpha=alpha,tp=int(called.sum()),n=100,
-                                     tpr=called.mean(),fixed=int(fixed.sum()),fixed_calls=int(called[fixed].sum()),
-                                     fp=fp,neutral_n=100,fpr=fp/100))
+            window_rows,window_nulls=window_rates(window,strengths,data,data)
+            rows.extend(window_rows)
+            nulls.extend(window_nulls)
     with ProcessPoolExecutor(max_workers=workers) as pool:
         list(pool.map(partial(figures.draw_case,out=OUT,origins=LABELS),
                       [(w,ORIGIN,s) for w in figures.WINDOWS for s in strengths]))

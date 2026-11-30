@@ -17,11 +17,12 @@ RAW = Path.home() / "sim/eas_causal_50k_20261123"
 OUT = series.OUT.parent / "eas_causal_50k_20261123"
 
 
-def prepare(raw, two_percent=False):
+def prepare(raw, two_percent=False, ongoing_only=False):
     old = json.loads((series.OUT / "simulation_manifest.json").read_text())
     configs = {}
+    pulse_windows = {"50k"} if ongoing_only else {"10k","50_30k"}
     for window, previous in old["configs"].items():
-        if two_percent and window=="50k":
+        if two_percent and window not in pulse_windows:
             continue
         cfg = dict(previous, allele_age_years=50000, retain_fixation=True,
                    seed_namespace=f"eas-causal-50k-v1:{window}:",
@@ -45,10 +46,13 @@ def prepare(raw, two_percent=False):
                     estimator="1000 fixed haplotype pairs, posterior-weighted cumulative TMRCA at 1..50 kya",
                     founder_rule="One independent de novo ancestry per slot; fresh introgression founder per proposal")
     if two_percent:
-        for role in ("reference","test"):
-            configs[role]=dict(configs["10k"], seed_namespace=f"eas-causal-pulse02-v1:{role}:")
+        if not ongoing_only:
+            for role in ("reference","test"):
+                configs[role]=dict(configs["10k"], seed_namespace=f"eas-causal-pulse02-v1:{role}:")
         manifest.update(origins=["introgression"],neutral_cohorts={"reference":100,"test":100},
                         founder_rule="Fresh 2% pulse founder per proposal")
+        if ongoing_only:
+            manifest["reused_neutral_bank_sha256"]=base.digest(OUT/"two_windows_pulse02/mass.npz")
     raw.mkdir(parents=True, exist_ok=True)
     path = raw/"manifest.json"
     if path.exists():
@@ -147,18 +151,24 @@ def group(raw, origin, window, slot, cfg, strengths=series.STRENGTHS):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--raw", type=Path)
-    p.add_argument("--two-percent", action="store_true", help="Run the two-window 2% pulse extension and both matched neutral cohorts")
+    modes=p.add_mutually_exclusive_group()
+    modes.add_argument("--two-percent", action="store_true", help="Run the two-window 2% pulse extension and both matched neutral cohorts")
+    modes.add_argument("--two-percent-ongoing", action="store_true", help="Run the additional 50 kya to present 2% pulse treatments")
     p.add_argument("--workers", type=int, default=4, choices=range(1,21))
     a = p.parse_args()
-    raw = (a.raw or (RAW.parent/"eas_causal_pulse02" if a.two_percent else RAW)).resolve()
-    cfgs = prepare(raw,a.two_percent)
+    pulse02 = a.two_percent or a.two_percent_ongoing
+    default_raw = RAW
+    if pulse02:
+        default_raw = RAW.parent/("eas_causal_pulse02_ongoing" if a.two_percent_ongoing else "eas_causal_pulse02")
+    raw = (a.raw or default_raw).resolve()
+    cfgs = prepare(raw,pulse02,a.two_percent_ongoing)
     for src in (Path(__file__), Path(arrays.__file__), Path(base.__file__), Path(arrays.ancestor.__file__)):
         dest = raw/"executed_sources"/(src.stem+"_"+base.digest(src)[:12]+".py")
         dest.parent.mkdir(exist_ok=True)
         if not dest.exists():
             shutil.copyfile(src, dest)
-    os.environ["LD_LIBRARY_PATH"] = str(Path(cfgs["10k"]["slim"]).parent.parent/"lib")+":"+os.environ.get("LD_LIBRARY_PATH","")
-    origins=("introgression",) if a.two_percent else ("introgression","de_novo")
+    os.environ["LD_LIBRARY_PATH"] = str(Path(next(iter(cfgs.values()))["slim"]).parent.parent/"lib")+":"+os.environ.get("LD_LIBRARY_PATH","")
+    origins=("introgression",) if pulse02 else ("introgression","de_novo")
     print(f"Started {time.ctime()} | {raw} | {a.workers} workers | configs={list(cfgs)} origins={origins}", flush=True)
     with ProcessPoolExecutor(max_workers=a.workers) as pool:
         jobs = [pool.submit(group, raw, origin, win, slot, cfg, (0.,) if win in ("reference","test") else series.STRENGTHS)
