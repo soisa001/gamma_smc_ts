@@ -17,10 +17,12 @@ RAW = Path.home() / "sim/eas_causal_50k_20261123"
 OUT = series.OUT.parent / "eas_causal_50k_20261123"
 
 
-def prepare(raw):
+def prepare(raw, two_percent=False):
     old = json.loads((series.OUT / "simulation_manifest.json").read_text())
     configs = {}
     for window, previous in old["configs"].items():
+        if two_percent and window=="50k":
+            continue
         cfg = dict(previous, allele_age_years=50000, retain_fixation=True,
                    seed_namespace=f"eas-causal-50k-v1:{window}:",
                    selected_condition="population focal copies > 0 at present, including fixation",
@@ -33,11 +35,20 @@ def prepare(raw):
             assert base.digest(cfg[field]) == cfg[field + "_sha256"]
         assert base.digest(base.REPO / "no_introgression_EAS_sim/resources/EAS.npz") == cfg["phlash_sha256"]
         configs[window] = cfg
+        if two_percent:
+            cfg.update(pulse_fraction=.02, seed_namespace=f"eas-causal-pulse02-v1:{window}:",
+                       ancestry_source_sha256=base.digest(arrays.ancestor.__file__),
+                       null_condition="Independent 2% pulse reference/test cohorts; original allele present today")
     manifest = dict(configs=configs, target=100, strengths=series.STRENGTHS, focal_bp=500000,
                     origins=["de_novo", "introgression"], source_bank=base.digest(series.OUT/"mass.npz"),
                     pairing="Common seed per attempt across strengths within each origin, window and independent replicate slot",
                     estimator="1000 fixed haplotype pairs, posterior-weighted cumulative TMRCA at 1..50 kya",
                     founder_rule="One independent de novo ancestry per slot; fresh introgression founder per proposal")
+    if two_percent:
+        for role in ("reference","test"):
+            configs[role]=dict(configs["10k"], seed_namespace=f"eas-causal-pulse02-v1:{role}:")
+        manifest.update(origins=["introgression"],neutral_cohorts={"reference":100,"test":100},
+                        founder_rule="Fresh 2% pulse founder per proposal")
     raw.mkdir(parents=True, exist_ok=True)
     path = raw/"manifest.json"
     if path.exists():
@@ -57,14 +68,14 @@ def prepare(raw):
     return configs
 
 
-def group(raw, origin, window, slot, cfg):
+def group(raw, origin, window, slot, cfg, strengths=series.STRENGTHS):
     work = raw/"groups"/origin/window/f"{slot:03d}"
     work.mkdir(parents=True, exist_ok=True)
     prefix = f"{origin}/{window}/slot_{slot:03d}"
     status = work/"progress.json"
     attempt = json.loads(status.read_text())["next_attempt"] if status.exists() else 0
     pending = []
-    for s in series.STRENGTHS:
+    for s in strengths:
         destination = work/f"s{s:g}"
         if (destination/"complete.json").exists():
             rec = json.loads((destination/"complete.json").read_text())
@@ -97,6 +108,7 @@ def group(raw, origin, window, slot, cfg):
                     founder.mkdir()
                     ids, sizes = old_onset(dict(cfg, ancestry_start_generations=2000), origin,
                                            cfg["seed_namespace"] + unit, founder)
+                    assert len(ids)==round(2*sizes[0]*cfg["pulse_fraction"])
                 else:
                     ids, sizes = meta["carrier_ids"], meta["sizes"]
                 def install(config, pop, seed, directory):
@@ -118,6 +130,8 @@ def group(raw, origin, window, slot, cfg):
                     assert record["trajectory_rows"] == 2001 and record["stop_years_ago"] == 0
                     record.update(base.score(cfg, directory, raw))
                     record.update(task, slot=slot, attempt=attempt, window=window, position=500000)
+                    if s==0:
+                        record["cohort"]=window
                     destination = work/directory.name
                     destination.mkdir(exist_ok=True)
                     for name in ("scores.npz","trajectory.tsv","observed.trees","model.slim","onset_provenance.json"):
@@ -132,24 +146,26 @@ def group(raw, origin, window, slot, cfg):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--raw", type=Path, default=RAW)
+    p.add_argument("--raw", type=Path)
+    p.add_argument("--two-percent", action="store_true", help="Run the two-window 2% pulse extension and both matched neutral cohorts")
     p.add_argument("--workers", type=int, default=4, choices=range(1,21))
     a = p.parse_args()
-    raw = a.raw.resolve()
-    cfgs = prepare(raw)
+    raw = (a.raw or (RAW.parent/"eas_causal_pulse02" if a.two_percent else RAW)).resolve()
+    cfgs = prepare(raw,a.two_percent)
     for src in (Path(__file__), Path(arrays.__file__), Path(base.__file__), Path(arrays.ancestor.__file__)):
         dest = raw/"executed_sources"/(src.stem+"_"+base.digest(src)[:12]+".py")
         dest.parent.mkdir(exist_ok=True)
         if not dest.exists():
             shutil.copyfile(src, dest)
     os.environ["LD_LIBRARY_PATH"] = str(Path(cfgs["10k"]["slim"]).parent.parent/"lib")+":"+os.environ.get("LD_LIBRARY_PATH","")
-    print(f"Started {time.ctime()} | {raw} | {a.workers} workers | 7200 selected histories", flush=True)
+    origins=("introgression",) if a.two_percent else ("introgression","de_novo")
+    print(f"Started {time.ctime()} | {raw} | {a.workers} workers | configs={list(cfgs)} origins={origins}", flush=True)
     with ProcessPoolExecutor(max_workers=a.workers) as pool:
-        jobs = [pool.submit(group, raw, origin, win, slot, cfg)
-                for slot in range(100) for win,cfg in cfgs.items() for origin in ("introgression","de_novo")]
+        jobs = [pool.submit(group, raw, origin, win, slot, cfg, (0.,) if win in ("reference","test") else series.STRENGTHS)
+                for slot in range(100) for win,cfg in cfgs.items() for origin in origins]
         for i,j in enumerate(as_completed(jobs), 1):
             j.result()
-            print(f"{time.ctime()} | {i}/600 groups finished", flush=True)
+            print(f"{time.ctime()} | {i}/{len(jobs)} groups finished", flush=True)
 
 
 if __name__ == "__main__":

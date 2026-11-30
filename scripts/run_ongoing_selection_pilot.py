@@ -24,7 +24,9 @@ def onset(cfg, origin, label, directory):
     lookup=lambda t: float(ne[np.searchsorted(times,t,side='right')-1])
     age=cfg.get('ancestry_start_generations',2000)
     size=round(lookup(age))
-    donors=round(2*size*.01) if origin=='introgression' else 0
+    donors=round(2*size*cfg.get('pulse_fraction',.01)) if origin=='introgression' else 0
+    if origin=='introgression':
+        assert 0 < donors < 2*size
     dem=msprime.Demography()
     dem.add_population(name='EAS',initial_size=size)
     if donors:

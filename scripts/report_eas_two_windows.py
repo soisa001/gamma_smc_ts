@@ -76,23 +76,23 @@ def prepare(raw, strengths, workers):
     prior.base.save(receipt, dict(inputs=signature, sha256=prior.base.sha(cache)))
 
 
-def save(fig, name):
+def save(fig, name, out=OUT):
     for ext in ("pdf","png"):
-        fig.savefig(OUT/f"{name}.{ext}", dpi=150, metadata={"Creator":"EAS causal-site selection study"})
+        fig.savefig(out/f"{name}.{ext}", dpi=150, metadata={"Creator":"EAS causal-site selection study"})
     plt.close(fig)
 
 
-def draw_case(args):
+def draw_case(args, out=OUT, origins=ORIGINS):
     w, origin, s = args
     name = key(origin,w,s)
-    with np.load(OUT/"trajectories.npz") as d:
+    with np.load(out/"trajectories.npz") as d:
         np.testing.assert_array_equal(d["years"], YEARS)
         neutral, selected = d[origin+"_neutral"],d[name]
     start,end = WINDOWS[w]
     plt.rcParams.update(STYLE)
     fig,axes = plt.subplots(2,1,figsize=(11,8.5),sharex=True,sharey=True)
     fig.subplots_adjust(left=.12,right=.97,bottom=.11,top=.80,hspace=.38)
-    fig.suptitle(f"{ORIGINS[origin]}   ·   Selection {start}–{end} kya   ·   s = {s:.3f}", y=.965, fontsize=22)
+    fig.suptitle(f"{origins[origin]}   ·   Selection {start}–{end} kya   ·   s = {s:.3f}", y=.965, fontsize=22)
     fig.legend([Line2D([],[],color="#536675",lw=.8),Line2D([],[],color="#384755",lw=2.5),Patch(color="#f8e6ca")],
                ["Individual replicate","Pointwise median","Selection window"], ncol=3,
                frameon=False,loc="upper center",bbox_to_anchor=(.53,.91))
@@ -107,49 +107,56 @@ def draw_case(args):
         ax.grid(axis="y",alpha=.15)
         ax.spines[["top","right"]].set_visible(False)
     axes[-1].set_xlabel("Time before present (kya)")
-    save(fig,"af_"+name)
+    save(fig,"af_"+name,out)
 
 
-def tables(strengths):
+def tables(strengths, extra_rows=(), out=OUT, origins=ORIGINS):
     with (prior.OUT/"power.tsv").open() as stream:
         rows = [r for r in csv.DictReader(stream,delimiter="\t") if r["window"] in WINDOWS]
-    assert len(rows) == 96 and all(int(r["n"])==int(r["neutral_n"])==100 for r in rows)
-    prior.previous.write_table(OUT/"power.tsv",rows)
+    rows.extend(extra_rows)
+    columns = [(w,o) for w in WINDOWS for o in origins]
+    assert len(rows) == 2*len(strengths)*len(columns) and all(int(r["n"])==int(r["neutral_n"])==100 for r in rows)
+    prior.previous.write_table(out/"power.tsv",rows)
     index = ["# Allele-frequency trajectories and within-window detection", "",
              "Each percentage in the treatment rows opens its allele-frequency PDF. Individual PNGs have the same filename stem. Each figure shows 100 surviving selected histories and 100 origin-matched held-out neutrals from 50 kya to present at 100-year plotting intervals. The shaded interval marks selection.", ""]
     for alpha in (.05,.01):
         vals = {(r["window"],r["origin"],float(r["s"])):r for r in rows if float(r["alpha"])==alpha}
-        rates = np.array([[int(vals[w,o,s]["tp"]) for w,o in COLUMNS] for s in strengths])
-        fpr = [int(vals[w,o,strengths[0]]["fp"]) for w,o in COLUMNS]
-        assert all(int(vals[w,o,s]["fp"])==fpr[i] for i,(w,o) in enumerate(COLUMNS) for s in strengths)
-        index.extend([f"## Pointwise p < {alpha:g}", "", "| s | 10–0 kya · de novo | 10–0 kya · introgression | 50–30 kya · de novo | 50–30 kya · introgression |",
-                      "|---:|---:|---:|---:|---:|"])
+        rates = np.array([[int(vals[w,o,s]["tp"]) for w,o in columns] for s in strengths])
+        fpr = [int(vals[w,o,strengths[0]]["fp"]) for w,o in columns]
+        assert all(int(vals[w,o,s]["fp"])==fpr[i] for i,(w,o) in enumerate(columns) for s in strengths)
+        headers = [f"{WINDOWS[w][0]}–{WINDOWS[w][1]} kya · {origins[o]}" for w,o in columns]
+        index.extend([f"## Pointwise p < {alpha:g}", "", "| s | "+" | ".join(headers)+" |",
+                      "|"+ "---:|"*(1+len(columns))])
         for s, row in zip(strengths,rates):
-            links = [f"[{v}%](af_{key(o,w,s)}.pdf)" for (w,o),v in zip(COLUMNS,row)]
+            links=[]
+            for (w,o),v in zip(columns,row):
+                folder = OUT if o in ORIGINS else out
+                link = Path(os.path.relpath(folder/f"af_{key(o,w,s)}.pdf", out)).as_posix()
+                links.append(f"[{v}%]({link})")
             index.append("| "+" | ".join([f"{s:.3f}",*links])+" |")
         index.extend(["| Neutral FPR | "+" | ".join(f"{v}%" for v in fpr)+" |",""])
         plt.rcParams.update(STYLE)
-        fig,ax=plt.subplots(figsize=(10,8.5))
+        fig,ax=plt.subplots(figsize=(10 if len(origins)==2 else 12.5,8.5))
         fig.subplots_adjust(left=.19,right=.96,top=.78,bottom=.11)
         fig.suptitle(f"Within-window detection at pointwise p < {alpha:g}",fontsize=21,y=.97)
         for i,title in enumerate(("10–0 kya","50–30 kya")):
-            ax.text(i*2+.5,-1.48,title,ha="center",va="center",fontsize=18,weight="bold",clip_on=False)
+            ax.text(i*len(origins)+(len(origins)-1)/2,-1.48,title,ha="center",va="center",fontsize=18,weight="bold",clip_on=False)
         grid=np.vstack([rates,fpr])
         for y,row in enumerate(grid):
             for x,v in enumerate(row):
                 cmap=plt.get_cmap("Oranges" if y==len(strengths) else "Blues")
                 ax.add_patch(plt.Rectangle((x-.5,y-.5),1,1,color=cmap(.08+.88*v/100),ec="white"))
                 ax.text(x,y,f"{v}%",ha="center",va="center",color="white" if v>=60 else "#142634",fontsize=13)
-        ax.axvline(1.5,color="white",lw=4)
-        ax.set(xlim=(-.5,3.5),ylim=(len(strengths)+.5,-.5),xticks=range(4),
-               xticklabels=[ORIGINS[o] for w,o in COLUMNS],yticks=range(len(grid)),
+        ax.axvline(len(origins)-.5,color="white",lw=4)
+        ax.set(xlim=(-.5,len(columns)-.5),ylim=(len(strengths)+.5,-.5),xticks=range(len(columns)),
+               xticklabels=[origins[o] for w,o in columns],yticks=range(len(grid)),
                yticklabels=[f"{s:.3f}" for s in strengths]+["Neutral FPR"],ylabel="Selection coefficient")
         ax.xaxis.tick_top()
         ax.tick_params(length=0,pad=6,labelsize=13)
         for sp in ax.spines.values(): sp.set_visible(False)
         fig.text(.5,.045,"Each percentage is a count out of 100 replicates.",ha="center",fontsize=14)
-        save(fig,f"power_{alpha:g}")
-    (OUT/"README.md").write_text("\n".join(index),encoding="utf-8")
+        save(fig,f"power_{alpha:g}",out)
+    (out/"README.md").write_text("\n".join(index),encoding="utf-8")
 
 
 def main():
