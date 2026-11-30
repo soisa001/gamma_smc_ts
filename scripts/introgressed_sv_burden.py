@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["numpy>=2,<3", "pysam==0.24.1", "google-crc32c==1.8.0"]
+# dependencies = ["numpy>=2,<3", "pysam==0.24.1", "google-crc32c==1.8.0", "isal==1.9.1"]
 # ///
 """Observed phased SV burden inside ASHG called introgressed tracts, GRCh38."""
 import argparse
@@ -9,13 +9,16 @@ from concurrent.futures import ProcessPoolExecutor
 import csv
 import fcntl
 import gzip
+import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import re
+from time import monotonic
 
 import numpy as np
-import pysam
+from isal import igzip
 
 from build_unified_sv_panel import info_dict, profile, write_tsv
 from median_sv_per_person import sample_header
@@ -25,6 +28,8 @@ STRIDE = 1 << 32  # Disjoint chromosome-coordinate ranges for different haplotyp
 METRICS = ('sv_alleles', 'unique_reference_span_bp', 'unique_alt_payload_bp',
            'unique_reference_bp_including_boundary_overlap')
 SCHEMA = 1
+SIMPLE = ('simple_DEL', 'simple_INS')
+INFO_FIELD = re.compile(rb'^(?:[^\t]*\t){7}([^\t]*)\t')
 
 
 def read_cohort(path):
@@ -173,47 +178,84 @@ def metrics(events, fragments, n):
     return lanes, people, len(positions)
 
 
-def scan(path, chrom, names, order, tracts, expected):
+class VerifiedInput(io.RawIOBase):
+    """Hash compressed bytes as the gzip decoder consumes them."""
+    def __init__(self, source, chrom):
+        super().__init__()
+        self.source = source
+        self.chrom = chrom
+        self.size = os.fstat(source.fileno()).st_size
+        self.checksum = hashlib.sha256()
+        self.bytes_read = 0
+        self.last_report = monotonic()
+
+    def readable(self):
+        return True
+
+    def readinto(self, buf):
+        count = self.source.readinto(buf)
+        self.checksum.update(memoryview(buf)[:count])
+        self.bytes_read += count
+        if monotonic() - self.last_report >= 60:
+            print(f'{self.chrom}: read {100*self.bytes_read/self.size:.1f}% of compressed VCF', flush=True)
+            self.last_report = monotonic()
+        return count
+
+
+def sv_lines(path, chrom, expected_sha):
+    with path.open('rb') as source:
+        reader = VerifiedInput(source, chrom)
+        with io.BufferedReader(reader, buffer_size=1024*1024) as compressed, igzip.open(compressed, 'rb') as vcf:
+            for line in vcf:
+                if line.startswith(b'#'):
+                    continue
+                info = INFO_FIELD.match(line)
+                if info and line.find(b'UP_KEY=', *info.span(1)) >= 0:
+                    yield line.rstrip(b'\r\n')
+        if reader.bytes_read != reader.size or reader.checksum.hexdigest() != expected_sha:
+            raise ValueError(f'{chrom}: unified VCF checksum mismatch')
+
+
+def scan(path, chrom, names, order, tracts, expected, expected_sha, simple_only):
     observed = Counter()
     qc = defaultdict(Counter)
     groups = defaultdict(list)
     fragments = defaultdict(list)
-    with pysam.BGZFile(str(path), 'r') as vcf:
-        for line in vcf:
-            if line.startswith(b'#') or b'UP_KEY=' not in line:
-                continue
-            fields = line.split(b'\t', 8)
-            tags = info_dict(fields[7].decode())
-            if 'UP_KEY' not in tags:
-                continue
-            pos = int(fields[1])
-            if fields[0].decode() != chrom:
-                raise ValueError(f'Unexpected contig in {path}')
-            kind, _, span, payload, key = profile(pos, fields[3].decode(), fields[4].decode(),
-                                                  tags, already_sv=True)
-            observed[kind] += 1
-            fmt, tail = fields[8].split(b'\t', 1)
-            haps, unknown = phased_carriers(fmt, tail, len(names), order)
-            counts = qc[kind]
-            counts['panel_records'] += 1
-            counts['unplaceable_ALT_copies'] += unknown
-            if not span and not payload and kind != 'symbolic_INS':
-                counts['unlocated_records'] += 1
-                counts['unlocated_placed_ALT_copies'] += len(haps)
-                continue
-            point = key[0]
-            hits, partial, pieces = placed_in_tracts(haps, span, point, tracts)
-            fragments[kind].extend(pieces)
-            counts['boundary_crossing_ALT_copies'] += partial
-            if len(hits):
-                groups[kind].append((pos, span, point, payload, hits))
+    for line in sv_lines(path, chrom, expected_sha):
+        fields = line.split(b'\t', 8)
+        tags = info_dict(fields[7].decode())
+        if 'UP_KEY' not in tags:
+            continue
+        pos = int(fields[1])
+        if fields[0].decode() != chrom:
+            raise ValueError(f'Unexpected contig in {path}')
+        kind, _, span, payload, key = profile(pos, fields[3].decode(), fields[4].decode(),
+                                              tags, already_sv=True)
+        observed[kind] += 1
+        if simple_only and kind not in SIMPLE:
+            continue
+        fmt, tail = fields[8].split(b'\t', 1)
+        haps, unknown = phased_carriers(fmt, tail, len(names), order)
+        counts = qc[kind]
+        counts['panel_records'] += 1
+        counts['unplaceable_ALT_copies'] += unknown
+        if not span and not payload and kind != 'symbolic_INS':
+            counts['unlocated_records'] += 1
+            counts['unlocated_placed_ALT_copies'] += len(haps)
+            continue
+        point = key[0]
+        hits, partial, pieces = placed_in_tracts(haps, span, point, tracts)
+        fragments[kind].extend(pieces)
+        counts['boundary_crossing_ALT_copies'] += partial
+        if len(hits):
+            groups[kind].append((pos, span, point, payload, hits))
     if observed != Counter(expected):
         raise ValueError(f'{chrom}: scanned SV class counts disagree with completed panel')
     return groups, fragments, qc
 
 
 def chromosome(task):
-    panel, ashg, out, chrom, cohort, matched = task
+    panel, ashg, out, chrom, cohort, matched, simple_only = task
     path = panel/chrom/f'{chrom}.unified.vcf.gz'
     cert = json.loads((path.parent/'done.json').read_text())['artifacts']
     stats = path.parent/'stats.json'
@@ -232,27 +274,49 @@ def chromosome(task):
     signature = dict(schema=SCHEMA, panel=identity(path), panel_sha=cert[path.name],
                      panel_stats_sha=cert[stats.name], tracts=str(tract), tracts_sha=sha,
                      cohort_sha=digest(ashg/'00_inputs/cohort.tsv'))
+    full_signature = signature
+    if simple_only:
+        signature = dict(signature, classes=list(SIMPLE))
     cache, marker = out/f'{chrom}.npz', out/f'{chrom}.json'
     if cache.is_file() and marker.is_file():
         saved = json.loads(marker.read_text())
         if saved['signature'] == signature and saved['sha256'] == digest(cache):
             print(f'Reused {chrom}', flush=True)
             return
+    if simple_only:
+        full_marker = out.parent/marker.name
+        full_cache = out.parent/cache.name
+        if full_marker.is_file() and full_cache.is_file():
+            saved = json.loads(full_marker.read_text())
+            if saved['signature'] == full_signature and saved['sha256'] == digest(full_cache):
+                with np.load(full_cache, allow_pickle=False) as data:
+                    select = np.isin(data['labels'], SIMPLE)
+                    arrays = {k: data[k][select] for k in ('labels','lanes','people','positions')}
+                    arrays.update(tract_bp=data['tract_bp'], cohort_tract_bp=data['cohort_tract_bp'])
+                tmp = cache.with_suffix('.tmp.npz')
+                np.savez_compressed(tmp, **arrays)
+                tmp.replace(cache)
+                qc = {k:v for k,v in saved['qc'].items() if k in SIMPLE}
+                json_write(marker, dict(signature=signature, sha256=digest(cache), qc=qc))
+                print(f'Reused full-run simple classes for {chrom}', flush=True)
+                return
     print(f'Scanning {chrom}', flush=True)
-    if digest(path) != cert[path.name]:
-        raise ValueError(f'{chrom}: unified VCF checksum mismatch')
     expected = {r['sv_class']: r['allele_records'] for r in json.loads(stats.read_text())['rows']
                 if r['source'] == 'combined' and r['sv_class'] != 'ALL'
                 and not r['sv_class'].endswith('_literal_and_symbolic')}
     tracts = tract_arrays(tract, chrom, cohort, matched)
-    groups, fragments, qc = scan(path, chrom, names, order, tracts, expected)
+    groups, fragments, qc = scan(path, chrom, names, order, tracts, expected, cert[path.name], simple_only)
+    print(f'{chrom}: verified VCF, summarizing SVs', flush=True)
     keys = sorted(expected)
     categories = {k: [k] for k in keys}
-    categories['ALL'] = keys
-    for typ in ('DEL', 'INS'):
-        kinds = [k for k in keys if k in ('simple_'+typ, 'symbolic_'+typ)]
-        if kinds:
-            categories[typ+'_literal_and_symbolic'] = kinds
+    if simple_only:
+        categories = {k:[k] for k in SIMPLE if k in expected}
+    else:
+        categories['ALL'] = keys
+        for typ in ('DEL', 'INS'):
+            kinds = [k for k in keys if k in ('simple_'+typ, 'symbolic_'+typ)]
+            if kinds:
+                categories[typ+'_literal_and_symbolic'] = kinds
     labels = sorted(categories)
     n = len(matched)
     results = []
@@ -263,15 +327,15 @@ def chromosome(task):
     tract_bp = reference_bp(*tracts, 2*n)
     cohort_tract_bp = int(reference_bp(tracts[0]%STRIDE, tracts[1]%STRIDE, 1)[0])
     tmp = cache.with_suffix('.tmp.npz')
-    np.savez_compressed(tmp, labels=labels, lanes=np.stack([v[0] for v in results]),
-                        people=np.stack([v[1] for v in results]), positions=[v[2] for v in results],
+    np.savez_compressed(tmp, labels=labels, lanes=np.asarray([v[0] for v in results], dtype='i8').reshape(len(labels),len(METRICS),2*n+1),
+                        people=np.asarray([v[1] for v in results], dtype='i8').reshape(len(labels),n), positions=[v[2] for v in results],
                         tract_bp=tract_bp, cohort_tract_bp=cohort_tract_bp)
     tmp.replace(cache)
     json_write(marker, dict(signature=signature, sha256=digest(cache), qc=qc))
     print(f'Completed {chrom}', flush=True)
 
 
-def reduce_results(out, chroms, matched):
+def reduce_results(out, chroms, matched, simple_only):
     n = len(matched)
     sums = defaultdict(lambda: np.zeros((len(METRICS), 2*n+1), dtype='i8'))
     people = defaultdict(lambda: np.zeros(n, dtype='i8'))
@@ -279,7 +343,7 @@ def reduce_results(out, chroms, matched):
     total_tracts = np.zeros(2*n, dtype='i8')
     total_cohort_bp = 0
     summary, qc = [], []
-    all_classes = set()
+    all_classes = set(SIMPLE) if simple_only else set()
     for chrom in chroms:
         with np.load(out/f'{chrom}.npz', allow_pickle=False) as data:
             all_classes.update(data['labels'].tolist())
@@ -326,7 +390,8 @@ def reduce_results(out, chroms, matched):
                     positions[k] += int(pos)
                     report(chrom, k, lanes, persons, pos, tracts, covered)
             for k, counts in json.loads((out/f'{chrom}.json').read_text())['qc'].items():
-                qc.append(dict(chrom=chrom, sv_class=k, **counts))
+                qc.append(dict(chrom=chrom, sv_class=k,
+                               **{'unlocated_records': 0, 'unlocated_placed_ALT_copies': 0, **counts}))
         for k in sorted(sums):
             report('all_selected_chromosomes', k, sums[k], people[k], positions[k], total_tracts, total_cohort_bp)
     tmp.replace(details)
@@ -362,7 +427,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--panel', type=Path, default=Path.home()/'unified_popped_lenient_p70')
     parser.add_argument('--ashg', type=Path, default=Path.home()/'ashg_revised')
-    parser.add_argument('--out', type=Path)
+    parser.add_argument('--out', type=Path, help='Full-run output root; simple-only results go in its simple_only subdirectory')
+    parser.add_argument('--simple-only', action='store_true',
+                        help='Summarize simple_DEL and simple_INS, reusing validated full-scan checkpoints')
     parser.add_argument('--jobs', type=int, choices=range(1,33), default=4)
     parser.add_argument('--chromosomes', nargs='+', default=[f'chr{i}' for i in range(1,22)])
     args = parser.parse_args()
@@ -371,6 +438,8 @@ def main():
     if len(set(chroms)) != len(chroms) or not set(chroms) <= {f'chr{i}' for i in range(1,22)}:
         parser.error('Expected distinct chromosomes from chr1 to chr21')
     out = args.out or args.panel/'introgressed_sv_burden'
+    if args.simple_only:
+        out = out/'simple_only'
     out.mkdir(parents=True, exist_ok=True)
     with (out/'.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -384,15 +453,15 @@ def main():
         if not matched:
             raise ValueError('No shared sample IDs in panel and tract cohort')
         params = dict(panel=str(args.panel), ashg=str(args.ashg), out=str(out), chromosomes=chroms,
-                      jobs=args.jobs, schema=SCHEMA, script_sha256=digest(__file__),
+                      jobs=args.jobs, simple_only=args.simple_only, schema=SCHEMA, script_sha256=digest(__file__),
                       tract_manifest_people=len(cohort), panel_people=len(panel_names),
                       matched_people=len(matched), method='full containment on ALT-carrying GT slot')
         print(json.dumps(params), flush=True)
         json_write(out/'parameters.json', params)
-        tasks = [(args.panel,args.ashg,out,c,cohort,matched) for c in chroms]
+        tasks = [(args.panel,args.ashg,out,c,cohort,matched,args.simple_only) for c in chroms]
         with ProcessPoolExecutor(max_workers=args.jobs) as pool:
             list(pool.map(chromosome, tasks))
-        reduce_results(out, chroms, matched)
+        reduce_results(out, chroms, matched, args.simple_only)
         print(f'Results: {out}')
 
 

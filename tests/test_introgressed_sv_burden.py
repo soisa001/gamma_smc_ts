@@ -97,6 +97,23 @@ def test_matching_slots_and_unique_bp_across_chromosomes(tmp_path):
     assert int(qc['chr1','simple_INS']['unplaceable_ALT_copies']) == 1
     assert 'Reused chr2' in subprocess.check_output(cmd, text=True)
 
+    # Exercise both paths: reuse chr1, scan chr2 directly. Compare every statistic
+    # to its corresponding full-run row, including person and haplotype medians.
+    (out/'chr2.json').unlink()
+    simple_cmd = cmd + ['--simple-only']
+    log = subprocess.check_output(simple_cmd, text=True)
+    assert 'Reused full-run simple classes for chr1' in log and 'Scanning chr2' in log
+    simple = out/'simple_only'
+    kinds = {'simple_INS', 'simple_DEL'}
+    for name in ['summary.tsv','chromosome_haplotype_medians.tsv','placement_qc.tsv','per_haplotype.tsv.gz']:
+        opener = gzip.open if name.endswith('.gz') else open
+        with opener(out/name,'rt') as old, opener(simple/name,'rt') as new:
+            rows = list(csv.DictReader(new, delimiter='\t'))
+            expected = [r for r in csv.DictReader(old, delimiter='\t') if r['sv_class'] in kinds]
+            assert rows == expected
+    assert 'Reused chr2' in subprocess.check_output(simple_cmd, text=True)
+    assert (out/'summary.tsv').exists()
+
 
 def test_complex_payload_and_boundary_spanning_disjoint_tracts():
     sys.path.insert(0, str(SCRIPT.parent))
@@ -114,3 +131,16 @@ def test_complex_payload_and_boundary_spanning_disjoint_tracts():
         'sv_alleles':[0,1,1], 'unique_reference_span_bp':[0,60,60],
         'unique_alt_payload_bp':[0,53,53], 'unique_reference_bp_including_boundary_overlap':[50,60,60]}
     assert pos == 1 and people.tolist() == [1]
+
+
+def test_sv_reader_hashes_compressed_bytes_and_only_checks_info(tmp_path):
+    sys.path.insert(0, str(SCRIPT.parent))
+    import pytest
+    from introgressed_sv_burden import sv_lines
+    path = tmp_path/'fixture.vcf.gz'
+    with pysam.BGZFile(str(path), 'w') as out:
+        out.write(b'chr1\t1\tUP_KEY=ID\tA\tG\t.\tPASS\t.\tGT\t0|0\n')
+        out.write(b'chr1\t2\t.\tA\tGC\t.\tPASS\tUP_KEY=P.1\tGT\t0|1\n')
+    assert len(list(sv_lines(path,'chr1',hashlib.sha256(path.read_bytes()).hexdigest()))) == 1
+    with pytest.raises(ValueError, match='checksum mismatch'):
+        list(sv_lines(path,'chr1','incorrect'))
