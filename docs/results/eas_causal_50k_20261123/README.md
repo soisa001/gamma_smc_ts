@@ -1,5 +1,7 @@
 # EAS causal-site selection array
 
+The [two-window comparison with 2% Neanderthal introgression](two_windows_pulse02/README.md) includes 24 additional treatments, their allele-frequency plots, and both pointwise detection thresholds alongside the original de novo and 1% pulse results. The 2% pulse placed the focal allele on 145 of 7,264 founding EAS haplotypes at 50 kya. Each treatment retained 100 surviving alleles, including fixations. The 2% calibration and held-out neutral cohorts each contain 100 independent surviving histories. The portable report command is `uv run --frozen python scripts/report_eas_pulse02.py report`.
+
 All 72 treatments reached 100 retained simulations. Of the 7,200 scored histories, 782 ended with the causal allele fixed. At the strict pointwise 0.05 threshold, selection at s = 0.01 from 10 kya to present was detected in 32 of 100 de novo histories and 15 of 100 introgression histories. With the same coefficient acting from 50 kya to present, detection reached 100 and 94 of 100, respectively. When selection ended at 30 kya, detection was 19 and 17 of 100.
 
 The full replicate counts and denominators at both thresholds are in [power.tsv](power.tsv) and [fpr.tsv](fpr.tsv). Figures include [the 0.05 heatmap](heatmap_0.05.pdf), [the 0.01 heatmap](heatmap_0.01.pdf), [power across strengths](power_by_strength.pdf), and recent-onset allele-frequency trajectories for both origins at s = 0.01 and s = 0.03. Each figure is available as a PDF and PNG.
