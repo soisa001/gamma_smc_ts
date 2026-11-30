@@ -1,0 +1,41 @@
+{
+  "inputs": {
+    "selected_manifest": "1b56693501930abd1a55e7647288d655cab679fbb633592e95e162e11647ec7c",
+    "neutral": "e3832d8ca327900bfef578a224cf9190597147f478a3c5c7b405ac478f266382",
+    "years_before_present": [
+      50000,
+      0
+    ],
+    "step_years": 100,
+    "windows": {
+      "10k": [
+        10,
+        0
+      ],
+      "50_30k": [
+        50,
+        30
+      ]
+    },
+    "strengths": [
+      0.001,
+      0.002,
+      0.003,
+      0.004,
+      0.005,
+      0.006,
+      0.007,
+      0.008,
+      0.009,
+      0.01,
+      0.02,
+      0.03
+    ],
+    "origins": [
+      "de_novo",
+      "introgression"
+    ],
+    "target": 100
+  },
+  "sha256": "d200d5f59770a6f5aabda179f572dd0307fe1bae7c41f4e9b15d03dc78ecb0c5"
+}
