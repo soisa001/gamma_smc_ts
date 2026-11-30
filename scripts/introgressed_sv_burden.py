@@ -75,8 +75,8 @@ def merge_intervals(starts, ends):
     return starts[new], ends[np.r_[new[1:], True]]
 
 
-def phased_carriers(fmt, tail, n, order):
-    """Return placed h1/h2 lane indices and count of matched unplaceable ALT copies."""
+def carrier_slots(fmt, tail, n, order):
+    """Return placed ALT slots and sample indices for unplaceable ALT copies."""
     if fmt.split(b':', 1)[0] != b'GT':
         raise ValueError('Expected leading GT')
     raw = re.sub(rb':[^\t]*', b'', tail) if b':' in fmt else tail
@@ -90,15 +90,16 @@ def phased_carriers(fmt, tail, n, order):
         resolved = (sep == 124) | (left == right)
         a, b = left == 49, right == 49
         return (np.r_[2*np.flatnonzero(a & resolved), 2*np.flatnonzero(b & resolved)+1],
-                int(np.count_nonzero(a & ~resolved) + np.count_nonzero(b & ~resolved)))
+                np.flatnonzero((a | b) & ~resolved))
     fields = raw.split(b'\t')
     if len(fields) != n:
         raise ValueError('GT sample count mismatch')
-    haps, unknown = [], 0
+    haps, unknown = [], []
     for i, col in enumerate(order):
         gt = fields[col]
         if gt in (b'.', b'0', b'1'):
-            unknown += gt == b'1'
+            if gt == b'1':
+                unknown.append(i)
             continue
         if not re.fullmatch(rb'[.01][|/][.01]', gt):
             raise ValueError('Unexpected ploidy or allele index')
@@ -107,23 +108,35 @@ def phased_carriers(fmt, tail, n, order):
                 haps.append(2*i)
             if gt[2] == 49:
                 haps.append(2*i+1)
-        else:
-            unknown += gt.count(b'1')
-    return np.asarray(haps, dtype='i8'), unknown
+        elif b'1' in gt:
+            unknown.append(i)
+    return np.asarray(haps, dtype='i8'), np.asarray(unknown, dtype='i8')
 
 
-def placed_in_tracts(haps, span, point, tracts):
+def phased_carriers(fmt, tail, n, order):
+    haps, unresolved = carrier_slots(fmt, tail, n, order)
+    return haps, len(unresolved)
+
+
+def tract_candidates(haps, a, b, tracts):
+    """First overlapping tract ID per carrier, with a full-containment flag."""
     starts, ends = tracts
-    if not len(ends) or not len(haps):
-        return haps[:0], 0, []
-    a, b = span if span else (point, point+1)
     offsets = haps * STRIDE
     first = np.searchsorted(ends, offsets+a, side='right')
     valid = first < len(ends)
     haps, offsets, first = haps[valid], offsets[valid], first[valid]
     overlap = starts[first] < offsets+b
+    haps, offsets, first = haps[overlap], offsets[overlap], first[overlap]
     contained = (starts[first] <= offsets+a) & (ends[first] >= offsets+b)
-    partial = overlap & ~contained
+    return haps, first, contained
+
+
+def placed_in_tracts(haps, span, point, tracts):
+    starts, ends = tracts
+    a, b = span if span else (point, point+1)
+    haps, first, contained = tract_candidates(haps, a, b, tracts)
+    offsets = haps * STRIDE
+    partial = ~contained
     fragments = []
     idx, off = first[partial], offsets[partial]
     while len(idx):
