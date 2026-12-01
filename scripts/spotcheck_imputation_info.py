@@ -8,10 +8,12 @@ import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import csv
+from decimal import Decimal, InvalidOperation
 import fcntl
 import gzip
 import hashlib
 import io
+from itertools import combinations
 import json
 import logging
 import math
@@ -249,15 +251,110 @@ def verdict(counts, models):
     return "CONSISTENT_ON_SAMPLED_SITES"
 
 
+def stored_scores(path, chrom):
+    sites = {}
+    with path.open("rb") as handle:
+        for line in handle:
+            if line.startswith(b"#"):
+                continue
+            chrom_name, pos, variant_id, ref, alt, _, _, attributes = (
+                item.decode() for item in line.rstrip(b"\r\n").split(b"\t", 8)[:8])
+            if chrom_name.removeprefix("chr") != str(chrom):
+                raise ValueError(f"Unexpected contig in chr{chrom} file")
+            key = (chrom_name, int(pos), ref, alt)
+            if key in sites:
+                sites[key] = None  # ambiguous even if the two INFO values agree
+                continue
+            tags = dict(item.split("=", 1) for item in attributes.split(";") if "=" in item)
+            identifiers = tuple([variant_id] + [tags.get(t, ".") for t in ("ID", "END", "SVTYPE", "SVLEN")])
+            is_sv = bool(tags.get("SVTYPE") or alt.startswith("<") or "[" in alt or "]" in alt
+                         or abs(len(ref) - len(alt)) >= 50)
+            sites[key] = (identifiers, tags.get("INFO", "."), is_sv)
+    return sites
+
+
+def compare_sites(files):
+    counts = Counter()
+    compared = []
+    for key in sorted(set().union(*(f.keys() for f in files))):
+        if not all(key in f for f in files):
+            counts["outside_five_way_intersection"] += 1
+            continue
+        records = [f[key] for f in files]
+        if any(r is None for r in records):
+            counts["duplicate_key"] += 1
+            continue
+        identity, _, is_sv = records[0]
+        if any(r[0] != identity for r in records[1:]):
+            counts["inconsistent_site_identifiers"] += 1
+            continue
+        alt = key[3]
+        if "," in alt or alt in (".", "*", "<NON_REF>", "<*>"):
+            counts["unsupported_alleles"] += 1
+            continue
+        if alt.startswith("<") and identity[0] == identity[1] == "." and not (
+                identity[2] != "." and re.match(r"<(DEL|DUP|INV)(:|>)", alt)):
+            counts["unresolved_symbolic_identity"] += 1
+            continue
+        strings = [r[1] for r in records]
+        try:
+            values = [Decimal(s) for s in strings]
+        except InvalidOperation:
+            values = []
+        if not values or not all(v.is_finite() for v in values):
+            counts["missing_or_invalid_info"] += 1
+            continue
+        distinct = len(set(values))
+        compared.append(dict(chrom=key[0], pos=key[1], ref=key[2], alt=alt, id=identity[0],
+                             sv=is_sv, scores=strings, distinct=distinct, spread=str(max(values)-min(values))))
+    return dict(counts), compared
+
+
+def report_comparison(results, out):
+    failed = [r for result in results for r in result["rows"] if "error" in r]
+    if failed:
+        raise SystemExit("Incomplete comparison. See run.log and compare.chr*.json for failed inputs.")
+    sites = [s for result in results for s in result["compared"]]
+    labels = LABELS[1:]
+    path = out / "five_batch_scores.tsv"
+    temp = path.with_suffix(".tmp")
+    with temp.open("w") as handle:
+        writer = csv.writer(handle, delimiter="\t")
+        writer.writerow(["chrom", "pos", "ref", "alt", "id", "sv", *labels, "distinct_scores", "max_minus_min"])
+        for s in sites:
+            writer.writerow([*(s[k] for k in ("chrom", "pos", "ref", "alt", "id", "sv")),
+                             *s["scores"], s["distinct"], s["spread"]])
+    temp.replace(path)
+    print("subset\tcompared\tall_five_equal\tat_least_one_differs\tmax_spread")
+    for name, rows in [("all", sites), ("recognizable_SVs", [s for s in sites if s["sv"]])]:
+        equal = sum(s["distinct"] == 1 for s in rows)
+        spread = max((Decimal(s["spread"]) for s in rows), default="NA")
+        print(name, len(rows), equal, len(rows)-equal, spread, sep="\t")
+    if sites:
+        print("batch_pair\tequal\tdifferent")
+        for i, j in combinations(range(5), 2):
+            equal = sum(Decimal(s["scores"][i]) == Decimal(s["scores"][j]) for s in sites)
+            print(f"{labels[i]}/{labels[j]}", equal, len(sites)-equal, sep="\t")
+    skipped = Counter()
+    for result in results:
+        skipped.update(result["excluded"])
+    print("Excluded keys:", dict(skipped))
+    print("Local per-variant scores:", path)
+
+
 def audit_chrom(args, chrom):
-    cache = args.out / f"chr{chrom}.json"
+    compare = args.compare_teaspoons
+    cache = args.out / (f"compare.chr{chrom}.json" if compare else f"chr{chrom}.json")
     params = dict(version=1, chrom=chrom, head_mib=args.head_mib, records=args.records, minibatch=args.minibatch)
     rows, members, overlaps = [], {}, {}
+    files = []
     with requests.Session() as session:
         token = subprocess.check_output(["gcloud", "auth", "print-access-token"], text=True).strip()
         session.headers["Authorization"] = f"Bearer {token}"
         session.params["userProject"] = args.project
         for label, uri in zip(LABELS, uris(chrom)):
+            if compare and label == LABELS[0]:
+                continue
             row = dict(batch=label, chrom=chrom, uri=uri)
             rows.append(row)
             try:
@@ -282,6 +379,11 @@ def audit_chrom(args, chrom):
                 with tempfile.TemporaryDirectory(dir=args.out) as temp:
                     path = Path(temp) / ("head.bcf" if row["uri"].endswith(".bcf") else "head.vcf")
                     bounded_vcf(data, path, args.records, len(data) == int(row["size"]))
+                    if compare:
+                        files.append(stored_scores(path, chrom))
+                        row["keys"] = len(files[-1])
+                        logging.info("chr%s %s %s keys in prefix", chrom, row["batch"], row["keys"])
+                        continue
                     samples, counts, models, fingerprint = inspect(path, chrom, args.minibatch)
                 row.update(samples=len(samples), counts=counts, models=models, fix_header_matches=fingerprint,
                            order_digest=hashlib.sha256("\0".join(samples).encode()).hexdigest(),
@@ -296,6 +398,8 @@ def audit_chrom(args, chrom):
                 if left in members and right in members:
                     overlaps[f"{left}/{right}"] = len(members[left] & members[right])
     result = dict(signature=signature, parameters=params, rows=rows, overlaps=overlaps)
+    if compare and len(files) == 5:
+        result["excluded"], result["compared"] = compare_sites(files)
     tmp = cache.with_suffix(".tmp")
     tmp.write_text(json.dumps(result, indent=2))
     tmp.replace(cache)
@@ -359,6 +463,8 @@ def main():
     cli.add_argument("--records", type=int, default=32)
     cli.add_argument("--minibatch", type=int, default=1000)
     cli.add_argument("--threads", type=int, default=4)
+    cli.add_argument("--compare-teaspoons", action="store_true",
+                     help="compare stored INFO across the five teaspoons files at matched sites")
     args = cli.parse_args()
     if min(args.head_mib, args.records, args.minibatch, args.threads) <= 0:
         cli.error("All numeric parameters must be positive")
@@ -371,7 +477,10 @@ def main():
         logging.info("Parameters %s", vars(args))
         with ThreadPoolExecutor(max_workers=args.threads) as pool_threads:
             results = list(pool_threads.map(lambda chrom: audit_chrom(args, chrom), range(1, 23)))
-        report(results, args.out)
+        if args.compare_teaspoons:
+            report_comparison(results, args.out)
+        else:
+            report(results, args.out)
 
 
 if __name__ == "__main__":
