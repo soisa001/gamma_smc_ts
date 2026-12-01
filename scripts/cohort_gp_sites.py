@@ -1,0 +1,451 @@
+# /// script
+# requires-python = ">=3.11,<3.14"
+# dependencies = ["cyvcf2==0.31.4", "numpy==2.2.6", "pysam==0.24.1", "requests==2.32.5", "google-crc32c==1.8.0"]
+# ///
+"""Stream the six Workbench cohort objects and write per-chromosome sites-only VCFs."""
+import argparse
+import base64
+from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, ExitStack
+import fcntl
+import gzip
+import hashlib
+import heapq
+from itertools import groupby
+import json
+import logging
+import math
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+
+import cyvcf2
+import google_crc32c
+import numpy as np
+import pysam
+import requests
+from urllib3.exceptions import HTTPError as TransferError
+
+from spotcheck_imputation_info import LABELS, object_url, uris
+
+
+METHOD = "diploid-gp-cohort-v1"
+TAGS = ("ID", "END", "SVTYPE", "SVLEN")
+EXPECTED = [50000, 10000, 10000, 10000, 10000, 10001]
+BGZF_EOF = bytes.fromhex("1f8b08040000000000ff0600424302001b0003000000000000000000")
+
+
+def checksum(path):
+    with path.open("rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
+def write_json(path, value):
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(value, indent=2, allow_nan=False))
+    tmp.replace(path)
+
+
+def cached_manifest(path):
+    try:
+        return json.loads(path.read_text())
+    except FileNotFoundError:
+        return {}
+    except (ValueError, UnicodeError):
+        logging.warning("Rebuilding unreadable manifest %s", path)
+        return {}
+
+
+def token():
+    return subprocess.check_output(["gcloud", "auth", "print-access-token"], text=True).strip()
+
+
+def inventory(chrom, project):
+    with requests.Session() as session:
+        session.headers["Authorization"] = "Bearer " + token()
+        sources = []
+        for uri in uris(chrom):
+            response = session.get(object_url(uri), params={"userProject": project, "fields": "size,generation,crc32c"},
+                                   timeout=(15, 90))
+            response.raise_for_status()
+            meta = response.json()
+            sources.append(dict(uri=uri, size=int(meta["size"]), generation=meta["generation"], crc32c=meta["crc32c"]))
+        return sources
+
+
+def stream_object(meta, project, dest):
+    offset, attempts, last_auth = 0, 0, 0
+    digest = google_crc32c.Checksum()
+    tail = b""
+    with requests.Session() as session:
+        session.params.update(userProject=project, generation=meta["generation"], alt="media")
+        while offset < meta["size"]:
+            if not last_auth or time.monotonic() - last_auth > 2400:
+                session.headers["Authorization"] = "Bearer " + token()
+                last_auth = time.monotonic()
+            end = min(meta["size"], offset + 128 * 2**20) - 1
+            try:
+                with session.get(object_url(meta["uri"]), stream=True, allow_redirects=False,
+                                 headers={"Range": f"bytes={offset}-{end}", "Accept-Encoding": "gzip"},
+                                 timeout=(30, 120)) as response:
+                    response.raise_for_status()
+                    if response.status_code != 206 or response.headers.get("Content-Range") != f"bytes {offset}-{end}/{meta['size']}":
+                        raise ValueError("GCS did not return the pinned, requested byte range")
+                    for chunk in response.raw.stream(2**20, decode_content=False):
+                        if offset + len(chunk) > end + 1:
+                            raise ValueError("GCS returned excess data")
+                        dest.write(chunk)
+                        digest.update(chunk)
+                        tail = (tail + chunk)[-28:] if len(chunk) < 28 else chunk[-28:]
+                        offset += len(chunk)
+                    if offset != end + 1:
+                        raise ConnectionError("Short GCS range")
+                attempts = 0
+            except (requests.RequestException, TransferError, ConnectionError) as exc:
+                if isinstance(exc, BrokenPipeError):
+                    raise
+                status = getattr(getattr(exc, "response", None), "status_code", None)
+                if status == 401:
+                    last_auth = 0
+                if attempts >= 5 or status in (400, 403, 404, 412, 416):
+                    raise
+                attempts += 1
+                logging.warning("%s retry %d from byte %d: %s", meta["uri"], attempts, offset, exc)
+                time.sleep(min(2**attempts, 30))
+    if base64.b64encode(digest.digest()).decode() != meta["crc32c"] or tail != BGZF_EOF:
+        raise ValueError(f"CRC32C or BGZF EOF validation failed for {meta['uri']}")
+
+
+def moments(record, n_samples):
+    """Return valid N, sums of dosage and posterior variance for each ALT."""
+    k = len(record.ALT)
+    if not k:
+        raise ValueError("VCF record has no ALT allele")
+    empty = (0, [0.0]*k, [0.0]*k)
+    if "GP" not in (record.FORMAT or []):
+        return empty
+    raw = record.format("GP")
+    width = (k + 1)*(k + 2)//2
+    if raw is None or raw.ndim != 2 or raw.shape[0] != n_samples:
+        raise ValueError("Invalid GP matrix")
+    if raw.shape[1] < width:
+        return empty  # no complete diploid GP in this record
+    if raw.shape[1] > width:
+        raw = raw[~np.isfinite(raw[:, width:]).any(axis=1), :width]
+    if k == 1:
+        # Most records are biallelic. Work on contiguous float64 vectors and
+        # use the pairwise form of Var(G) to avoid cancellation near fixation.
+        p0, p1, p2 = raw.T.astype(np.float64, order="C")
+        total = p0 + p1 + p2
+        good = ((np.abs(total-1) <= 0.001501) & (p0 >= 0) & (p0 <= 1)
+                & (p1 >= 0) & (p1 <= 1) & (p2 >= 0) & (p2 <= 1))
+        if not good.all():
+            p0, p1, p2, total = p0[good], p1[good], p2[good], total[good]
+        d = (p1 + 2*p2) / total
+        v = (p1*(p0+p2) + 4*p0*p2) / (total*total)
+        return len(total), [float(d.sum())], [float(v.sum())]
+    gp = raw.astype(np.float64)
+    sums = gp.sum(axis=1)
+    # Allow three-decimal GP serialization and normalize retained probability triples/vectors.
+    good = (np.isfinite(sums) & (np.abs(sums - 1) <= min(0.01, 0.0005 * width + 1e-6))
+            & (gp.min(axis=1) >= 0) & (gp.max(axis=1) <= 1))
+    if not good.all():
+        gp, sums = gp[good], sums[good]
+    if not len(gp):
+        return empty
+    gp /= sums[:, None]
+    doses, variances = [], []
+    for a in range(1, k + 1):
+        hom = a*(a+1)//2 + a
+        # In diploid VCF Number=G order, genotype j/i occurs at i*(i+1)/2+j (j <= i).
+        first = a*(a+1)//2
+        d = gp[:, first:hom].sum(axis=1) + 2*gp[:, hom]
+        for other in range(a+1, k+1):
+            d += gp[:, other*(other+1)//2 + a]
+        doses.append(float(d.sum()))
+        variances.append(float(np.maximum(0, d + 2*gp[:, hom] - d*d).sum()))
+    return len(gp), doses, variances
+
+
+def field(value):
+    if isinstance(value, tuple):
+        return ",".join(field(v) for v in value)
+    return "." if value is None or value in (-2147483648, -2147483647) else str(value)
+
+
+def summarize(path, chrom, stats, names, label, expected_samples):
+    start = time.monotonic()
+    n_records = excluded = last = 0
+    contig = None
+    with closing(cyvcf2.VCF(str(path))) as reader, gzip.open(stats, "wt", compresslevel=1) as out:
+        samples = reader.samples
+        if len(samples) != expected_samples:
+            raise ValueError(f"{label}: expected {expected_samples} samples, observed {len(samples)}")
+        hashes = [hashlib.sha256(s.encode()).digest() for s in samples]
+        if not samples or len(set(hashes)) != len(samples):
+            raise ValueError(f"{label}: empty or duplicate sample IDs")
+        manifest = b"".join(sorted(hashes))
+        names.write_bytes(manifest)
+        for r in reader:
+            if r.CHROM.removeprefix("chr") != str(chrom) or (contig and r.CHROM != contig) or r.POS < last:
+                raise ValueError(f"{label}: wrong chromosome or unsorted input at {r.CHROM}:{r.POS}")
+            contig, last = r.CHROM, r.POS
+            try:
+                n, ds, var = moments(r, len(samples))
+            except ValueError as exc:
+                raise ValueError(f"{label} {contig}:{last}: {exc}") from exc
+            attrs = [field(r.INFO.get(t)) for t in TAGS]
+            if attrs[1] == "." and r.end > r.start + len(r.REF):
+                attrs[1] = str(r.end)  # BCF can convey the span through its record length.
+            row = [last, r.REF, ",".join(r.ALT), r.ID or ".", attrs, n, ds, var]
+            out.write(json.dumps(row, separators=(",", ":"), allow_nan=False) + "\n")
+            n_records += 1
+            excluded += len(samples)-n
+            if n_records % 10000 == 0:
+                logging.info("chr%s %s: %d records through POS %s, %.1f min", chrom, label, n_records,
+                             last, (time.monotonic()-start)/60)
+        if not n_records:
+            raise ValueError(f"{label}: chromosome input has no records")
+        meta_lines = [line for line in reader.raw_header.splitlines() if line.startswith("##ALT=<")]
+        contig_lines = [line for line in reader.raw_header.splitlines()
+                        if line.startswith((f"##contig=<ID={contig},", f"##contig=<ID={contig}>"))]
+    return dict(contig=contig, contig_lines=contig_lines, alt_lines=meta_lines, samples=len(samples),
+                sample_digest=hashlib.sha256(manifest).hexdigest(), records=n_records, excluded_gp=excluded)
+
+
+def batch(args, chrom, index, meta, work):
+    label = LABELS[index]
+    stats, names, marker = [work / (label + ext) for ext in (".jsonl.gz", ".hashes", ".json")]
+    if stats.exists() and names.exists():
+        data = cached_manifest(marker)
+        if (data.get("method") == METHOD and data.get("source") == meta and checksum(stats) == data.get("stats_sha256")
+                and checksum(names) == data.get("sample_digest")):
+            logging.info("chr%s reusing %s summary", chrom, label)
+            return stats, names, data
+    tmp_stats, tmp_names = Path(str(stats)+".part"), Path(str(names)+".part")
+    tmp_meta = Path(str(marker)+".part")
+    # HTSlib can block with the interpreter lock held while opening a pipe.
+    # Decode in a separate process so the network writer always makes progress.
+    cmd = [sys.executable, __file__, "_summarize", str(chrom), str(tmp_stats), str(tmp_names),
+           label, str(tmp_meta), str(args.out/"run.log"), str(EXPECTED[index])]
+    with subprocess.Popen(cmd, stdin=subprocess.PIPE) as parser:
+        try:
+            with parser.stdin as dest:
+                stream_object(meta, args.project, dest)
+        except BaseException:
+            parser.kill()
+            raise
+        if parser.wait():
+            raise RuntimeError(f"chr{chrom} {label}: genotype parser failed")
+    data = json.loads(tmp_meta.read_text())
+    tmp_meta.unlink()
+    data.update(source=meta, method=METHOD, stats_sha256=checksum(tmp_stats))
+    tmp_stats.replace(stats)
+    tmp_names.replace(names)
+    write_json(marker, data)
+    logging.info("chr%s %s verified %d variants, %d excluded sample-site GPs", chrom, label,
+                 data["records"], data["excluded_gp"])
+    return stats, names, data
+
+
+def partition(rows, alt):
+    """Separate repeated alleles at one POS only with a shared, unambiguous identifier scheme."""
+    duplicate = len({i for i, r in rows}) < len(rows)
+    symbolic = any(a.startswith("<") for a in alt.split(","))
+    if len(rows) == 1:
+        return [rows]
+    # Atom ID, VCF ID, and then END for interval SVs. Allow a missing identifier
+    # to fall through to another complete discriminator.
+    options = [[r[4][0] for _, r in rows], [r[3] for _, r in rows]]
+    if all(a.startswith(("<DEL", "<DUP", "<INV", "<CNV")) for a in alt.split(",")):
+        options.append([r[4][1] for _, r in rows])
+    candidates = []
+    for priority, keys in enumerate(options):
+        if "." in keys:
+            continue
+        grouped = defaultdict(list)
+        for key, item in zip(keys, rows):
+            grouped[key].append(item)
+        if all(len({i for i, _ in g}) == len(g) for g in grouped.values()):
+            if priority == 0:
+                return list(grouped.values())  # keep distinct annotated atomic variants separate
+            candidates.append(list(grouped.values()))
+    if not duplicate and not symbolic:
+        return [rows]
+    if not candidates:
+        raise ValueError("Ambiguous repeated or symbolic allele: no usable atomic ID, VCF ID or interval END")
+    # Prefer a discriminator that establishes agreement across batches.
+    return min(candidates, key=len)
+
+
+def emit_group(handle, contig, group):
+    rows = [r for _, r in group]
+    pos, ref, alt = rows[0][:3]
+    ids = dict.fromkeys(v for r in rows for v in r[3].split(";") if v != ".")
+    tags = []
+    for j, key in enumerate(TAGS):
+        values = {r[4][j] for r in rows if r[4][j] != "."}
+        if len(values) > 1:
+            raise ValueError(f"{contig}:{pos} {key} conflicts for this allele")
+        if values:
+            tags.append(f"{key}={values.pop()}")
+    n = sum(r[5] for r in rows)
+    afs, infos = [], []
+    for j in range(len(rows[0][6])):
+        p = min(1.0, max(0.0, math.fsum(r[6][j] for r in rows)/(2*n))) if n else None
+        afs.append("." if p is None else format(p, ".10g"))
+        if p is None or not 0 < p < 1:
+            infos.append(".")
+        else:
+            score = 1 - math.fsum(r[7][j] for r in rows)/(2*n*p*(1-p))
+            infos.append(format(max(0.0, score), ".10g"))
+    tags.extend([f"AF={','.join(afs)}", f"INFO={','.join(infos)}", f"N_GP={n}", f"N_BATCH={len(rows)}"])
+    line = [contig, str(pos), ";".join(ids) or ".", ref, alt, ".", ".", ";".join(tags)]
+    handle.write(("\t".join(line)+"\n").encode())
+
+
+def tagged_rows(handle, index):
+    for line in handle:
+        row = json.loads(line)
+        yield row[0], index, row
+
+
+def combine(parts, output):
+    first = parts[0][2]
+    contig = first["contig"]
+    seen = set()
+    alt_defs = {}
+    contig_line = f"##contig=<ID={contig}>"
+    contig_lengths = set()
+    for _, names, data in parts:
+        if data["contig"] != contig:
+            raise ValueError("Inconsistent contig naming across batches")
+        raw = names.read_bytes()
+        hashes = {raw[k:k+32] for k in range(0, len(raw), 32)}
+        if len(hashes) != data["samples"] or seen & hashes:
+            raise ValueError("Duplicate or overlapping sample IDs across batches")
+        seen.update(hashes)
+        for line in data["alt_lines"]:
+            alt_defs.setdefault(line.split(",", 1)[0], line)
+        for line in data["contig_lines"]:
+            length = re.search(r",length=(\d+)[,>]", line, re.I)
+            if length:
+                contig_lengths.add(int(length.group(1)))
+            if length or not contig_lengths:
+                contig_line = line
+    if len(contig_lengths) > 1:
+        raise ValueError("Inconsistent contig lengths across batches")
+    header = ["##fileformat=VCFv4.3", "##source=cohort_gp_sites", contig_line, *alt_defs.values()]
+    for tag, number, typ, desc in [
+            ("ID",".","String","Input atomic variant identifier(s)"), ("END","1","Integer","End of variant"),
+            ("SVTYPE","1","String","Structural variant type"), ("SVLEN",".","Integer","Structural variant length(s)"),
+            ("AF","A","Float","ALT frequency from valid normalized diploid GP"),
+            ("INFO","A","Float","Pooled diploid IMPUTE INFO, floored at zero; missing for zero denominator"),
+            ("N_GP","1","Integer","Samples contributing valid GP"), ("N_BATCH","1","Integer","Batches containing the record")]:
+        header.append(f'##INFO=<ID={tag},Number={number},Type={typ},Description="{desc}">')
+    header.append("#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO")
+    histogram = Counter()
+    with ExitStack() as stack:
+        out = stack.enter_context(pysam.BGZFile(str(output), "wb"))
+        out.write(("\n".join(header)+"\n").encode())
+        streams = [tagged_rows(stack.enter_context(gzip.open(path, "rt")), i) for i, (path, _, _) in enumerate(parts)]
+        for pos, records in groupby(heapq.merge(*streams, key=lambda x: x[0]), key=lambda x: x[0]):
+            alleles = defaultdict(list)
+            for _, i, r in records:
+                alleles[r[1], r[2]].append((i, r))
+            for (_, alt), rows in alleles.items():
+                try:
+                    for group in partition(rows, alt):
+                        emit_group(out, contig, group)
+                        histogram[len(group)] += 1
+                except ValueError as exc:
+                    raise ValueError(f"{contig}:{pos}: {exc}") from exc
+    if sum(k*v for k, v in histogram.items()) != sum(data["records"] for _, _, data in parts):
+        raise ValueError("Batch record accounting failed")
+    pysam.tabix_index(str(output), preset="vcf", csi=True)
+    with pysam.VariantFile(output) as vcf:
+        if len(vcf.header.samples) or sum(1 for _ in vcf.fetch(contig)) != sum(histogram.values()):
+            raise ValueError("Sites-only header, index or record count validation failed")
+    return dict(histogram)
+
+
+def check_membership(batches, expected):
+    if expected is not None and [batches[label]["sample_digest"] for label in LABELS] != expected:
+        raise ValueError("Batch membership differs between chromosomes")
+
+
+def run_chrom(args, chrom, expected_membership=None):
+    sources = inventory(chrom, args.project)
+    out = args.out / f"chr{chrom}.cohort.sites.vcf.gz"
+    index = Path(str(out)+".csi")
+    receipt = args.out / f"chr{chrom}.complete.json"
+    work = args.out / f".chr{chrom}.work"
+    def cleanup():
+        for label in LABELS:
+            for ext in (".jsonl.gz", ".hashes", ".json", ".jsonl.gz.part", ".hashes.part", ".json.part", ".json.tmp"):
+                (work / (label+ext)).unlink(missing_ok=True)
+        if work.is_dir() and not any(work.iterdir()):
+            work.rmdir()
+    if out.exists() and index.exists():
+        prior = cached_manifest(receipt)
+        if (prior.get("method") == METHOD and prior.get("sources") == sources and prior.get("output_sha256") == checksum(out)
+                and prior.get("index_sha256") == checksum(index)):
+            check_membership(prior["batches"], expected_membership)
+            logging.info("chr%s reusing verified sites VCF", chrom)
+            cleanup()
+            return prior
+    work.mkdir(exist_ok=True)
+    logging.info("chr%s sources=%s, free disk %.1f GiB", chrom, sources,
+                 os.statvfs(work).f_bavail * os.statvfs(work).f_frsize / 2**30)
+    with ThreadPoolExecutor(max_workers=args.workers) as pool:
+        jobs = [pool.submit(batch, args, chrom, i, source, work) for i, source in enumerate(sources)]
+        parts = [job.result() for job in jobs]
+    batches = {LABELS[i]: p[2] for i, p in enumerate(parts)}
+    check_membership(batches, expected_membership)
+    tmp = work / out.name
+    tmp_index = Path(str(tmp)+".csi")
+    tmp_index.unlink(missing_ok=True)
+    histogram = combine(parts, tmp)
+    result = dict(method=METHOD, sources=sources, batches=batches,
+                  sites_by_n_batch=histogram, output_sha256=checksum(tmp), index_sha256=checksum(tmp_index))
+    tmp.replace(out)
+    tmp_index.replace(index)
+    write_json(receipt, result)
+    cleanup()
+    logging.info("chr%s complete: %d sites; sites by contributing file count %s", chrom, sum(histogram.values()), histogram)
+    return result
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("--project", required=True)
+    cli.add_argument("--out", type=Path, required=True)
+    cli.add_argument("--chromosomes", nargs="+", type=int, choices=range(1,23), default=list(range(1,23)))
+    cli.add_argument("--workers", type=int, choices=range(1,7), default=4)
+    args = cli.parse_args()
+    os.umask(0o077)
+    args.out = args.out.resolve()
+    args.out.mkdir(parents=True, exist_ok=True)
+    with (args.out / ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s",
+                            handlers=[logging.FileHandler(args.out/"run.log"), logging.StreamHandler()])
+        logging.info("method=%s parameters=%s versions cyvcf2=%s numpy=%s pysam=%s", METHOD, vars(args),
+                     cyvcf2.__version__, np.__version__, pysam.__version__)
+        membership = None
+        for chrom in dict.fromkeys(args.chromosomes):
+            result = run_chrom(args, chrom, membership)
+            membership = [result["batches"][label]["sample_digest"] for label in LABELS]
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["_summarize"]:
+        logging.basicConfig(filename=sys.argv[7], level=logging.INFO, format="%(asctime)s %(message)s")
+        result = summarize("/dev/stdin", int(sys.argv[2]), Path(sys.argv[3]), Path(sys.argv[4]), sys.argv[5], int(sys.argv[8]))
+        Path(sys.argv[6]).write_text(json.dumps(result))
+    else:
+        main()
