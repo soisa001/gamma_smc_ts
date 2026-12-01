@@ -27,10 +27,8 @@ import cyvcf2
 import google_crc32c
 import numpy as np
 import pysam
-import requests
-from urllib3.exceptions import HTTPError as TransferError
 
-from spotcheck_imputation_info import LABELS, object_url, uris
+from spotcheck_imputation_info import LABELS, uris
 
 
 METHOD = "diploid-gp-cohort-v1"
@@ -60,64 +58,45 @@ def cached_manifest(path):
         return {}
 
 
-def token():
-    return subprocess.check_output(["gcloud", "auth", "print-access-token"], text=True).strip()
+def storage_command(project):
+    cmd = ["gcloud", "storage"]
+    if project:
+        cmd.append(f"--billing-project={project}")
+    return cmd
 
 
 def inventory(chrom, project):
-    with requests.Session() as session:
-        session.headers["Authorization"] = "Bearer " + token()
-        sources = []
-        for uri in uris(chrom):
-            response = session.get(object_url(uri), params={"userProject": project, "fields": "size,generation,crc32c"},
-                                   timeout=(15, 90))
-            response.raise_for_status()
-            meta = response.json()
-            sources.append(dict(uri=uri, size=int(meta["size"]), generation=meta["generation"], crc32c=meta["crc32c"]))
-        return sources
+    sources = []
+    for uri in uris(chrom):
+        cmd = storage_command(project) + ["objects", "describe", uri, "--raw", "--format=json(size,generation,crc32c)"]
+        meta = json.loads(subprocess.check_output(cmd))
+        sources.append(dict(uri=uri, size=int(meta["size"]), generation=str(meta["generation"]), crc32c=meta["crc32c"]))
+    return sources
 
 
 def stream_object(meta, project, dest):
-    offset, attempts, last_auth = 0, 0, 0
+    source = f"{meta['uri']}#{meta['generation']}"
+    cmd = storage_command(project) + ["cp", "--do-not-decompress", source, "-"]
+    size = 0
     digest = google_crc32c.Checksum()
     tail = b""
-    with requests.Session() as session:
-        session.params.update(userProject=project, generation=meta["generation"], alt="media")
-        while offset < meta["size"]:
-            if not last_auth or time.monotonic() - last_auth > 2400:
-                session.headers["Authorization"] = "Bearer " + token()
-                last_auth = time.monotonic()
-            end = min(meta["size"], offset + 128 * 2**20) - 1
-            try:
-                with session.get(object_url(meta["uri"]), stream=True, allow_redirects=False,
-                                 headers={"Range": f"bytes={offset}-{end}", "Accept-Encoding": "gzip"},
-                                 timeout=(30, 120)) as response:
-                    response.raise_for_status()
-                    if response.status_code != 206 or response.headers.get("Content-Range") != f"bytes {offset}-{end}/{meta['size']}":
-                        raise ValueError("GCS did not return the pinned, requested byte range")
-                    for chunk in response.raw.stream(2**20, decode_content=False):
-                        if offset + len(chunk) > end + 1:
-                            raise ValueError("GCS returned excess data")
-                        dest.write(chunk)
-                        digest.update(chunk)
-                        tail = (tail + chunk)[-28:] if len(chunk) < 28 else chunk[-28:]
-                        offset += len(chunk)
-                    if offset != end + 1:
-                        raise ConnectionError("Short GCS range")
-                attempts = 0
-            except (requests.RequestException, TransferError, ConnectionError) as exc:
-                if isinstance(exc, BrokenPipeError):
-                    raise
-                status = getattr(getattr(exc, "response", None), "status_code", None)
-                if status == 401:
-                    last_auth = 0
-                if attempts >= 5 or status in (400, 403, 404, 412, 416):
-                    raise
-                attempts += 1
-                logging.warning("%s retry %d from byte %d: %s", meta["uri"], attempts, offset, exc)
-                time.sleep(min(2**attempts, 30))
-    if base64.b64encode(digest.digest()).decode() != meta["crc32c"] or tail != BGZF_EOF:
-        raise ValueError(f"CRC32C or BGZF EOF validation failed for {meta['uri']}")
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE) as transfer:
+        try:
+            with transfer.stdout as pipe:
+                while chunk := pipe.read(2**20):
+                    size += len(chunk)
+                    if size > meta["size"]:
+                        raise ValueError(f"Excess bytes copying {source}")
+                    dest.write(chunk)
+                    digest.update(chunk)
+                    tail = (tail + chunk)[-28:] if len(chunk) < 28 else chunk[-28:]
+        except BaseException:
+            transfer.kill()
+            raise
+        if transfer.wait():
+            raise subprocess.CalledProcessError(transfer.returncode, cmd)
+    if size != meta["size"] or base64.b64encode(digest.digest()).decode() != meta["crc32c"] or tail != BGZF_EOF:
+        raise ValueError(f"Size, CRC32C or BGZF EOF validation failed for {source}")
 
 
 def moments(record, n_samples):
@@ -422,7 +401,7 @@ def run_chrom(args, chrom, expected_membership=None):
 
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("--project", required=True)
+    cli.add_argument("--project", help="optional billing project override for gcloud storage")
     cli.add_argument("--out", type=Path, required=True)
     cli.add_argument("--chromosomes", nargs="+", type=int, choices=range(1,23), default=list(range(1,23)))
     cli.add_argument("--workers", type=int, choices=range(1,7), default=4)

@@ -1,16 +1,13 @@
 import base64
-from collections import Counter
 import contextlib
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
-import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
-from urllib.parse import parse_qs, urlparse
 
 import google_crc32c
 import numpy as np
@@ -68,53 +65,49 @@ class CohortSitesTest(unittest.TestCase):
     def test_streamed_six_batch_output_and_recovery(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            args = SimpleNamespace(out=root, workers=4, project="fixture")
-            sources = [fixture(root, i) for i in range(6)]
-            hits = Counter()
-            bad = {3}
-            class Storage(BaseHTTPRequestHandler):
-                def log_message(self, *args):
-                    pass
-
-                def do_GET(self):
-                    url = urlparse(self.path)
-                    i = int(url.path[1:])
-                    data = sources[i]
-                    query = parse_qs(url.query)
-                    if (query.get("userProject") != ["fixture"] or
-                            self.headers.get("Authorization") != "Bearer synthetic"):
-                        self.send_error(403)
-                        return
-                    if "alt" in query:
-                        if query.get("generation") != ["234"] or self.headers["Range"] != f"bytes=0-{len(data)-1}":
-                            self.send_error(416)
-                            return
-                        hits[i] += 1
-                        self.send_response(206)
-                        self.send_header("Content-Range",f"bytes 0-{len(data)-1}/{len(data)}")
-                    else:
-                        crc = google_crc32c.Checksum(data).digest()
-                        data = json.dumps(dict(generation="234", size=len(data),
-                                               crc32c=base64.b64encode(crc).decode() if i not in bad else "broken")).encode()
-                        self.send_response(200)
-                    self.send_header("Content-Length", str(len(data)))
-                    self.end_headers()
-                    self.wfile.write(data)
-            server = ThreadingHTTPServer(("127.0.0.1", 0), Storage)
-            threading.Thread(target=server.serve_forever, daemon=True).start()
-            self.addCleanup(server.server_close)
-            self.addCleanup(server.shutdown)
+            args = SimpleNamespace(out=root, workers=4, project=None)
+            for i in range(6):
+                data = fixture(root, i)
+                (root/f"{i}.bytes").write_bytes(data)
+                crc = base64.b64encode(google_crc32c.Checksum(data).digest()).decode()
+                (root/f"{i}.meta").write_text(json.dumps(dict(size=str(len(data)), generation="234", crc32c=crc)))
+            (root/"bad").touch()
+            cli = root/"gcloud"
+            cli.write_text("""#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+root = Path(__file__).parent
+args = sys.argv[1:]
+if args[:3] == ["storage", "objects", "describe"]:
+    uri, raw, fmt = args[3:]
+    assert raw == "--raw" and fmt == "--format=json(size,generation,crc32c)"
+    data = json.loads((root/(uri.split("/")[-1]+".meta")).read_text())
+    if uri.endswith("/3") and (root/"bad").exists():
+        data["crc32c"] = "broken"
+    print(json.dumps(data))
+else:
+    command, cp, option, source, dest = args
+    uri, generation = source.split("#")
+    assert [command, cp, option, generation, dest] == ["storage", "cp", "--do-not-decompress", "234", "-"]
+    key = uri.split("/")[-1]
+    with (root/(key+".hits")).open("a") as hits:
+        print("copy", file=hits)
+    sys.stdout.buffer.write((root/(key+".bytes")).read_bytes())
+""")
+            cli.chmod(0o700)
+            def copies():
+                return [(root/f"{i}.hits").read_text().count("copy") for i in range(6)]
             with contextlib.ExitStack() as stack:
-                urls = {u:f"http://127.0.0.1:{server.server_port}/{i}" for i,u in enumerate(sites.uris(1))}
-                stack.enter_context(patch.object(sites, "object_url", urls.__getitem__))
-                stack.enter_context(patch.object(sites, "token", return_value="synthetic"))
+                stack.enter_context(patch.dict(os.environ, {"PATH": str(root)+os.pathsep+os.environ["PATH"]}))
+                os.environ.pop("GOOGLE_PROJECT", None)
+                stack.enter_context(patch.object(sites, "uris", lambda chrom: [f"gs://fixture/{i}" for i in range(6)]))
                 stack.enter_context(patch.object(sites, "EXPECTED", [1]*6))
                 with self.assertRaisesRegex(ValueError, "CRC32C"):
                     sites.run_chrom(args, 1)
                 self.assertFalse((root / "chr1.complete.json").exists())
-                bad.clear()
+                (root/"bad").unlink()
                 receipt = sites.run_chrom(args, 1)
-                self.assertEqual(hits, {0:1,1:1,2:1,3:2,4:1,5:1})
+                self.assertEqual(copies(), [1,1,1,2,1,1])
                 self.assertEqual(receipt["sites_by_n_batch"], {6:4,1:1})
                 self.assertFalse((root / ".chr1.work").exists())
                 vcf = root / "chr1.cohort.sites.vcf.gz"
@@ -135,7 +128,7 @@ class CohortSitesTest(unittest.TestCase):
                     self.assertEqual(rows["unique"].info["N_BATCH"],1)
                     self.assertEqual(rows["unique"].info["N_GP"],1)
                 sites.run_chrom(args, 1)
-                self.assertEqual(sum(hits.values()),7)
+                self.assertEqual(sum(copies()),7)
 
 
 if __name__ == "__main__":
