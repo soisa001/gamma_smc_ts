@@ -26,9 +26,10 @@ def compare(window, cutoffs, selected, references, held_out, trajectories, rng, 
     print("Selected call counts:\n", calls)
     print("Held-out neutral call counts:\n", false_calls)
     print("Threshold at last cutoff (% posterior mass):", np.round(thresholds[:,-1]*100,2))
-    print("Median AF at origin, selection onset, selection end, present (%):")
-    time_indices = [0,400,500,500] if window=="10k" else [0,0,200,500]
-    print(np.round(np.median(trajectories[:,:,time_indices],axis=1)*100,2))
+    if trajectories is not None:
+        print("Median AF at origin, selection onset, selection end, present (%):")
+        time_indices = [0,400,500,500] if window=="10k" else [0,0,200,500]
+        print(np.round(np.median(trajectories[:,:,time_indices],axis=1)*100,2))
 
     # Independently resample entire replicate curves within each bank/cohort.
     # Each reference draw supplies one threshold curve for all 100 queries.
