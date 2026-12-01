@@ -18,11 +18,12 @@ def draw_panel(ax, origin, strengths, rows, windows):
     for y,s in enumerate([*strengths,None]):
         for x,w in enumerate(windows):
             row = rows[origin,w,s or strengths[0]]
-            value = int(row["tp"] if s is not None else row["fp"])
-            assert int(row["n"])==int(row["neutral_n"])==100
+            count, total = ("tp","n") if s is not None else ("fp","neutral_n")
+            assert 0<=int(row[count])<=int(row[total]) and int(row[total])>0
+            value = 100*int(row[count])/int(row[total])
             color = plt.get_cmap("Blues" if s is not None else "Oranges")(.08+.88*value/100)
             ax.add_patch(Rectangle((x,y),1,1,facecolor=color,edgecolor="white",linewidth=1))
-            ax.text(x+.5,y+.5,f"{value}%",ha="center",va="center",fontsize=13,
+            ax.text(x+.5,y+.5,f"{value:g}%",ha="center",va="center",fontsize=13,
                     color="white" if value>=60 else "#152635")
     ax.set(xlim=(0,2),ylim=(1+len(strengths),0),xticks=[.5,1.5],
            xticklabels=[f"{start}–{end} kya" for start,end in windows.values()],yticks=np.arange(len(strengths)+1)+.5,
@@ -40,8 +41,10 @@ def render(alpha, models, strengths, rows, windows, out):
     fig.subplots_adjust(left=.12 if combined else .31,right=.98,top=.80,bottom=.095,wspace=.12)
     title="Within-window detection" if combined else ORIGINS[models[0]]
     fig.suptitle(title,y=.98,fontsize=23,weight="bold")
-    subtitle=f"Pointwise p < {alpha:g}   ·   100 replicates per cell"
-    fig.text(.5,.915,subtitle,ha="center",fontsize=15)
+    n, = {int(r["n"]) for r in rows.values()}
+    neutral_n, = {int(r["neutral_n"]) for r in rows.values()}
+    sizes=f"{n} replicates per cell" if n==neutral_n else f"{n} selected   ·   {neutral_n:,} test neutrals"
+    fig.text(.5,.915,f"Pointwise p < {alpha:g}   ·   {sizes}",ha="center",fontsize=14)
     for ax,origin in zip(axs[0],models):
         draw_panel(ax,origin,strengths,rows,windows)
         if combined: ax.set_title(ORIGINS[origin],fontsize=17,pad=28)

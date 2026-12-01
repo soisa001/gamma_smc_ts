@@ -95,9 +95,11 @@ def write_table(path, rows):
 
 def rank_p(ref,obs):
     for a in (ref,obs):
-        assert a.shape==(100,50) and np.isfinite(a).all() and np.diff(a,axis=1).min()>=-1e-12
+        assert a.ndim==2 and len(a)>0 and a.shape[1]==50 and np.isfinite(a).all() and np.diff(a,axis=1).min()>=-1e-12
         assert a.min()>=0 and a.max()<=1+1e-12
-    return (1+(ref[:,None,:]>=obs[None,:,:]).sum(axis=0))/101
+    ordered=np.sort(ref,axis=0)
+    below=np.column_stack([np.searchsorted(r,v,side="left") for r,v in zip(ordered.T,obs.T)])
+    return (1+len(ref)-below)/(len(ref)+1)
 
 
 def report():
