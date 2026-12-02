@@ -1,0 +1,13 @@
+origin	window	alpha	fp	n	fpr
+de_novo	10k	0.05	61	1000	0.061
+de_novo	10k	0.01	14	1000	0.014
+de_novo	50k	0.05	73	1000	0.073
+de_novo	50k	0.01	19	1000	0.019
+introgression	10k	0.05	59	1000	0.059
+introgression	10k	0.01	18	1000	0.018
+introgression	50k	0.05	72	1000	0.072
+introgression	50k	0.01	27	1000	0.027
+introgression_2pct	10k	0.05	41	1000	0.041
+introgression_2pct	10k	0.01	12	1000	0.012
+introgression_2pct	50k	0.05	66	1000	0.066
+introgression_2pct	50k	0.01	18	1000	0.018

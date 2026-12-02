@@ -44,7 +44,8 @@ def render(alpha, models, strengths, rows, windows, out):
     n, = {int(r["n"]) for r in rows.values()}
     neutral_n, = {int(r["neutral_n"]) for r in rows.values()}
     sizes=f"{n} replicates per cell" if n==neutral_n else f"{n} selected   ·   {neutral_n:,} test neutrals"
-    fig.text(.5,.915,f"Pointwise p < {alpha:g}   ·   {sizes}",ha="center",fontsize=14)
+    separator="\n" if not combined and n!=neutral_n else "   ·   "
+    fig.text(.5,.915,f"Pointwise p < {alpha:g}{separator}{sizes}",ha="center",va="center",fontsize=14)
     for ax,origin in zip(axs[0],models):
         draw_panel(ax,origin,strengths,rows,windows)
         if combined: ax.set_title(ORIGINS[origin],fontsize=17,pad=28)
