@@ -1,8 +1,12 @@
 import base64
 import contextlib
+import gzip
 import json
 import os
 from pathlib import Path
+import random
+import shutil
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -45,6 +49,40 @@ def fixture(folder, index):
 
 
 class CohortSitesTest(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("cc"), "optional fast reader requires a C compiler")
+    def test_fast_text_reader_matches_htslib(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rng = random.Random(20261202)
+            data = gzip.decompress(fixture(root, 2)).decode()
+            header = data.split("#CHROM")[0] + '##FORMAT=<ID=GT,Number=1,Type=String,Description="GT">\n'
+            header += "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ta\tb\tc\n"
+            raw = root/"diff.vcf"
+            with raw.open("w") as out:
+                out.write(header)
+                for i in range(1, 1001):
+                    a = rng.randrange(1001)
+                    b = rng.randrange(1001-a)
+                    gp = ",".join(f"{t/1000:.3f}" for t in (a,b,1000-a-b))
+                    print("chr1", i, "name", "A", "G", ".", "PASS", "ID=atom", "GT:GP",
+                          "0|1:"+gp, "0|0:1,0,0", "./.:.", sep="\t", file=out)
+                print("chr1",1001,"sv","A","<DEL>",".",".","END=1100;SVTYPE=DEL;SVLEN=-99",
+                      "GP:GT","0,0.0001,0.9999:1/1","0,1e0,0:0/1",".:./.", sep="\t",file=out)
+                print("chr1",1002,"tri","A","G,T",".",".",".","GP","0,0,0,0,1,0",".",".",sep="\t",file=out)
+                print("chr1",1003,"noGP","A","G",".",".",".","GT","0/0","0/1","1/1",sep="\t",file=out)
+            gz = root/"diff.vcf.gz"
+            pysam.tabix_compress(str(raw),str(gz))
+            src = Path(sites.__file__).with_name("cohort_gp_decode.c")
+            with patch.object(sites, "__file__", str(root/"runner.py")):
+                def run(name):
+                    out = root/(name+".gz")
+                    meta = sites.summarize(gz, 1, out, root/(name+".hashes"), "teaspoons_0", 3)
+                    return meta, gzip.decompress(out.read_bytes())
+                expected = run("hts")
+                subprocess.run(["cc","-std=c11","-O3","-ffp-contract=off","-shared","-fPIC",str(src),
+                                "-o",str(root/"cohort_gp_decode_v1.so")],check=True)
+                self.assertEqual(run("fast"), expected)
+
     def test_posterior_mass_and_allele_specific_moments(self):
         def record(alts, matrix):
             return SimpleNamespace(ALT=alts, FORMAT=["GP"], format=lambda _:np.array(matrix, dtype=np.float32))

@@ -7,7 +7,8 @@ import argparse
 import base64
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, ExitStack
+from contextlib import closing, ExitStack, contextmanager
+import ctypes
 import fcntl
 import gzip
 import hashlib
@@ -99,7 +100,7 @@ def stream_object(meta, project, dest):
         raise ValueError(f"Size, CRC32C or BGZF EOF validation failed for {source}")
 
 
-def moments(record, n_samples):
+def moments(record, n_samples, gp_type=None):
     """Return valid N, sums of dosage and posterior variance for each ALT."""
     k = len(record.ALT)
     if not k:
@@ -107,7 +108,7 @@ def moments(record, n_samples):
     empty = (0, [0.0]*k, [0.0]*k)
     if "GP" not in (record.FORMAT or []):
         return empty
-    raw = record.format("GP")
+    raw = record.format("GP") if gp_type is None else record.format("GP", vtype=gp_type)
     width = (k + 1)*(k + 2)//2
     if raw is None or raw.ndim != 2 or raw.shape[0] != n_samples:
         raise ValueError("Invalid GP matrix")
@@ -150,6 +151,66 @@ def moments(record, n_samples):
     return len(gp), doses, variances
 
 
+def text_records(stream, full, sites, decode, n_samples, label):
+    table = (np.arange(1001)/1000.0).astype(np.float32)
+    doses = np.empty(n_samples, dtype=np.float64)
+    variances = np.empty_like(doses)
+    buffers = table.ctypes.data, doses.ctypes.data, variances.ctypes.data
+    gp_type = next((h["Type"] for h in full.header_iter()
+                    if h.type == "FORMAT" and h["ID"] == "GP"), "Float")
+    fast = fallback = 0
+    for index, line in enumerate(stream):
+        if index and index % 100000 == 0:
+            logging.info("GP text reader %s: %d fast records, %d HTSlib records", label, fast, fallback)
+        line = line.removesuffix(b"\r")
+        fields = line.split(b"\t", 9)
+        if len(fields) == 10 and gp_type == "Float" and fields[4] != b"." and b"," not in fields[4]:
+            fmt = fields[8].split(b":")
+            length = decode(fields[9], len(fields[9]), n_samples, fmt.index(b"GP"), *buffers) if b"GP" in fmt else 0
+            if length:
+                record = sites.variant_from_string(b"\t".join(fields[:8]).decode())
+                fast += 1
+                n = length - 1
+                yield record, (n, [float(doses[:n].sum())], [float(variances[:n].sum())])
+                continue
+        record = full.variant_from_string(line.decode())
+        fallback += 1
+        yield record, moments(record, n_samples, gp_type)
+    logging.info("GP text reader %s: %d fast records, %d HTSlib records", label, fast, fallback)
+
+
+@contextmanager
+def input_records(path, label):
+    library = Path(__file__).with_name("cohort_gp_decode_v1.so")
+    if label == LABELS[0] or not library.is_file():
+        with closing(cyvcf2.VCF(str(path))) as reader:
+            samples = reader.samples
+            yield samples, reader.raw_header, ((r, moments(r, len(samples))) for r in reader)
+        return
+    decode = ctypes.CDLL(str(library)).cohort_gp_decode
+    decode.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_int,
+                       ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+    decode.restype = ctypes.c_int
+    with ExitStack() as stack:
+        stream = stack.enter_context(pysam.BGZFile(str(path), "rb"))
+        header = []
+        for line in stream:
+            if not line.startswith(b"#"):
+                raise ValueError("Missing VCF sample header")
+            header.append(line.removesuffix(b"\r"))
+            if line.startswith(b"#CHROM\t"):
+                break
+        if not header or not header[-1].startswith(b"#CHROM\t"):
+            raise ValueError("Incomplete VCF header")
+        raw_header = b"\n".join(header).decode() + "\n"
+        full = stack.enter_context(closing(cyvcf2.Writer.from_string(os.devnull, raw_header)))
+        header[-1] = b"\t".join(header[-1].split(b"\t", 8)[:8])
+        sites = stack.enter_context(closing(cyvcf2.Writer.from_string(os.devnull, b"\n".join(header).decode()+"\n")))
+        samples = full.samples
+        logging.info("Using fast GP text reader for %s", label)
+        yield samples, full.raw_header, text_records(stream, full, sites, decode, len(samples), label)
+
+
 def field(value):
     if isinstance(value, tuple):
         return ",".join(field(v) for v in value)
@@ -160,8 +221,7 @@ def summarize(path, chrom, stats, names, label, expected_samples):
     start = time.monotonic()
     n_records = excluded = last = 0
     contig = None
-    with closing(cyvcf2.VCF(str(path))) as reader, gzip.open(stats, "wt", compresslevel=1) as out:
-        samples = reader.samples
+    with input_records(path, label) as (samples, raw_header, records), gzip.open(stats, "wt", compresslevel=1) as out:
         if len(samples) != expected_samples:
             raise ValueError(f"{label}: expected {expected_samples} samples, observed {len(samples)}")
         hashes = [hashlib.sha256(s.encode()).digest() for s in samples]
@@ -169,14 +229,10 @@ def summarize(path, chrom, stats, names, label, expected_samples):
             raise ValueError(f"{label}: empty or duplicate sample IDs")
         manifest = b"".join(sorted(hashes))
         names.write_bytes(manifest)
-        for r in reader:
+        for r, (n, ds, var) in records:
             if r.CHROM.removeprefix("chr") != str(chrom) or (contig and r.CHROM != contig) or r.POS < last:
                 raise ValueError(f"{label}: wrong chromosome or unsorted input at {r.CHROM}:{r.POS}")
             contig, last = r.CHROM, r.POS
-            try:
-                n, ds, var = moments(r, len(samples))
-            except ValueError as exc:
-                raise ValueError(f"{label} {contig}:{last}: {exc}") from exc
             attrs = [field(r.INFO.get(t)) for t in TAGS]
             if attrs[1] == "." and r.end > r.start + len(r.REF):
                 attrs[1] = str(r.end)  # BCF can convey the span through its record length.
@@ -189,8 +245,8 @@ def summarize(path, chrom, stats, names, label, expected_samples):
                              last, (time.monotonic()-start)/60)
         if not n_records:
             raise ValueError(f"{label}: chromosome input has no records")
-        meta_lines = [line for line in reader.raw_header.splitlines() if line.startswith("##ALT=<")]
-        contig_lines = [line for line in reader.raw_header.splitlines()
+        meta_lines = [line for line in raw_header.splitlines() if line.startswith("##ALT=<")]
+        contig_lines = [line for line in raw_header.splitlines()
                         if line.startswith((f"##contig=<ID={contig},", f"##contig=<ID={contig}>"))]
     return dict(contig=contig, contig_lines=contig_lines, alt_lines=meta_lines, samples=len(samples),
                 sample_digest=hashlib.sha256(manifest).hexdigest(), records=n_records, excluded_gp=excluded)
