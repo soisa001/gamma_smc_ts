@@ -1,6 +1,7 @@
 """Assemble expanded survival-conditioned neutral banks and recalibrate the ongoing EAS tables."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
 import shutil
 
@@ -95,7 +96,7 @@ def prepare(raw,workers):
     tmp.replace(path)
 
 
-def report():
+def report(selected_bank=None, output=OUT):
     meta=base.read(OUT/"inputs.json")
     for name,digest in meta["hashes"].items(): assert base.sha(OUT/name)==digest
     for d in (ROOT,pulse.OUT,ongoing.OUT):
@@ -103,7 +104,8 @@ def report():
     strengths=base.read(ongoing.OUT/"simulation_manifest.json")["strengths"]
     rows,nulls=[],[]
     with np.load(OUT/"banks.npz") as b,np.load(ROOT/"mass.npz") as old, \
-         np.load(pulse.OUT/"mass.npz") as two,np.load(ongoing.OUT/"mass.npz") as extended:
+         np.load(pulse.OUT/"mass.npz") as two,np.load(ongoing.OUT/"mass.npz") as extended, \
+         (np.load(selected_bank) if selected_bank is not None else nullcontext()) as expanded:
         for model in MODELS:
             ref=b[model+"_reference"];test=b[model+"_test"]
             assert ref.shape==test.shape==(1000,50)
@@ -112,6 +114,7 @@ def report():
                 if w not in ongoing.WINDOWS: continue
                 source=old
                 if model==pulse.ORIGIN: source=two if w=="10k" else extended
+                if expanded is not None: source=expanded
                 for alpha in (.05,.01):
                     fp=int((p_test[:,:high]<alpha).any(axis=1).sum())
                     nulls.append(dict(origin=model,window=w,alpha=alpha,fp=fp,n=len(test),fpr=fp/len(test)))
@@ -123,9 +126,9 @@ def report():
                         rows.append(dict(origin=model,window=w,s=s,alpha=alpha,tp=int(called.sum()),n=len(called),
                             tpr=called.mean(),fixed=int(fixed.sum()),fixed_calls=int(called[fixed].sum()),
                             fp=fp,neutral_n=len(test),fpr=fp/len(test),reference_n=len(ref)))
-    pulse.prior.previous.write_table(OUT/"power.tsv",rows)
-    pulse.prior.previous.write_table(OUT/"fpr.tsv",nulls)
-    ongoing.heatmap.plot_tables(OUT,OUT,ongoing.WINDOWS)
+    pulse.prior.previous.write_table(output/"power.tsv",rows)
+    pulse.prior.previous.write_table(output/"fpr.tsv",nulls)
+    ongoing.heatmap.plot_tables(output,output,ongoing.WINDOWS)
 
 
 if __name__=="__main__":
