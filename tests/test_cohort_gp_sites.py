@@ -1,5 +1,6 @@
 import base64
 import contextlib
+import fcntl
 import gzip
 import json
 import os
@@ -49,6 +50,17 @@ def fixture(folder, index):
 
 
 class CohortSitesTest(unittest.TestCase):
+    def test_handoff_leaves_an_unrelated_output_lock_owner_alone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            args = SimpleNamespace(out=Path(tmp), workers=8, handoff=True)
+            path = args.out / ".lock"
+            with path.open("a") as owner, path.open("a") as replacement:
+                fcntl.flock(owner, fcntl.LOCK_EX)
+                with patch.object(sites.signal, "pidfd_send_signal") as send:
+                    with self.assertRaisesRegex(RuntimeError, "another program"):
+                        sites.acquire_run_lock(replacement, args)
+                    send.assert_not_called()
+
     @unittest.skipUnless(shutil.which("cc"), "optional fast reader requires a C compiler")
     def test_fast_text_reader_matches_htslib(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -120,7 +132,7 @@ if args[:3] == ["storage", "objects", "describe"]:
     uri, raw, fmt = args[3:]
     assert raw == "--raw" and fmt == "--format=json(size,generation,crc32c)"
     data = json.loads((root/(uri.split("/")[-1]+".meta")).read_text())
-    if uri.endswith("/3") and (root/"bad").exists():
+    if uri.endswith("/0") and (root/"bad").exists():
         data["crc32c"] = "broken"
     print(json.dumps(data))
 else:
@@ -144,8 +156,9 @@ else:
                     sites.run_chrom(args, 1)
                 self.assertFalse((root / "chr1.complete.json").exists())
                 (root/"bad").unlink()
+                args.workers = 8  # Upgrade a four-reader run with five verified checkpoints.
                 receipt = sites.run_chrom(args, 1)
-                self.assertEqual(copies(), [1,1,1,2,1,1])
+                self.assertEqual(copies(), [2,1,1,1,1,1])
                 self.assertEqual(receipt["sites_by_n_batch"], {6:4,1:1})
                 self.assertFalse((root / ".chr1.work").exists())
                 vcf = root / "chr1.cohort.sites.vcf.gz"

@@ -20,6 +20,7 @@ import math
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -180,10 +181,11 @@ def text_records(stream, full, sites, decode, n_samples, label):
 
 
 @contextmanager
-def input_records(path, label):
+def input_records(path, label, bcf_threads=0):
     library = Path(__file__).with_name("cohort_gp_decode_v1.so")
     if label == LABELS[0] or not library.is_file():
-        with closing(cyvcf2.VCF(str(path))) as reader:
+        threads = bcf_threads if label == LABELS[0] and bcf_threads else None
+        with closing(cyvcf2.VCF(str(path), threads=threads)) as reader:
             samples = reader.samples
             yield samples, reader.raw_header, ((r, moments(r, len(samples))) for r in reader)
         return
@@ -217,11 +219,11 @@ def field(value):
     return "." if value is None or value in (-2147483648, -2147483647) else str(value)
 
 
-def summarize(path, chrom, stats, names, label, expected_samples):
+def summarize(path, chrom, stats, names, label, expected_samples, bcf_threads=0):
     start = time.monotonic()
     n_records = excluded = last = 0
     contig = None
-    with input_records(path, label) as (samples, raw_header, records), gzip.open(stats, "wt", compresslevel=1) as out:
+    with input_records(path, label, bcf_threads) as (samples, raw_header, records), gzip.open(stats, "wt", compresslevel=1) as out:
         if len(samples) != expected_samples:
             raise ValueError(f"{label}: expected {expected_samples} samples, observed {len(samples)}")
         hashes = [hashlib.sha256(s.encode()).digest() for s in samples]
@@ -266,7 +268,8 @@ def batch(args, chrom, index, meta, work):
     # HTSlib can block with the interpreter lock held while opening a pipe.
     # Decode in a separate process so the network writer always makes progress.
     cmd = [sys.executable, __file__, "_summarize", str(chrom), str(tmp_stats), str(tmp_names),
-           label, str(tmp_meta), str(args.out/"run.log"), str(EXPECTED[index])]
+           label, str(tmp_meta), str(args.out/"run.log"), str(EXPECTED[index]),
+           str(max(0, args.workers - len(LABELS)) if index == 0 else 0)]
     with subprocess.Popen(cmd, stdin=subprocess.PIPE) as parser:
         try:
             with parser.stdin as dest:
@@ -436,7 +439,7 @@ def run_chrom(args, chrom, expected_membership=None):
     work.mkdir(exist_ok=True)
     logging.info("chr%s sources=%s, free disk %.1f GiB", chrom, sources,
                  os.statvfs(work).f_bavail * os.statvfs(work).f_frsize / 2**30)
-    with ThreadPoolExecutor(max_workers=args.workers) as pool:
+    with ThreadPoolExecutor(max_workers=min(args.workers, len(sources))) as pool:
         jobs = [pool.submit(batch, args, chrom, i, source, work) for i, source in enumerate(sources)]
         parts = [job.result() for job in jobs]
     batches = {LABELS[i]: p[2] for i, p in enumerate(parts)}
@@ -455,22 +458,107 @@ def run_chrom(args, chrom, expected_membership=None):
     return result
 
 
+def lock_owner(lock):
+    stat = os.fstat(lock.fileno())
+    key = (os.major(stat.st_dev), os.minor(stat.st_dev), stat.st_ino)
+    for line in Path("/proc/locks").read_text().splitlines():
+        fields = line.split()
+        if fields[1:4] != ["FLOCK", "ADVISORY", "WRITE"]:
+            continue
+        major, minor, inode = fields[5].split(":")
+        if (int(major, 16), int(minor, 16), int(inode)) == key:
+            return int(fields[4])
+    return None
+
+
+def acquire_run_lock(lock, args):
+    if not args.handoff:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return True
+    # Only one replacement should signal the previous runner. Its children
+    # continue to EOF and commit their batch checkpoints under the old lock.
+    with (args.out / ".handoff.lock").open("a+") as handoff:
+        try:
+            fcntl.flock(handoff, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("Another runner is already handling this handoff.", flush=True)
+            return False
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            pass
+        pid = lock_owner(lock)
+        if pid is None:
+            # The previous owner might have finished between the two checks.
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise RuntimeError("Cannot identify the output lock owner in this Linux PID namespace") from exc
+            return True
+        try:
+            fd = os.pidfd_open(pid)
+        except ProcessLookupError:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            return True
+        try:
+            if lock_owner(lock) == pid:
+                proc = Path(f"/proc/{pid}")
+                argv = os.fsdecode((proc / "cmdline").read_bytes()).rstrip("\0").split("\0")
+                if (len(argv) < 2 or (proc / "cwd" / argv[1]).resolve() != Path(__file__).resolve()
+                        or "_summarize" in argv):
+                    raise RuntimeError("Output lock belongs to another program; cannot hand off this run")
+                old_workers = 4
+                for i, arg in enumerate(argv):
+                    if arg.split("=", 1)[0] in ("--workers", "--threads"):
+                        old_workers = int(arg.split("=", 1)[1] if "=" in arg else argv[i+1])
+                if old_workers == args.workers:
+                    print(f"The active runner already has {old_workers} processing slots.", flush=True)
+                    return False
+                start_ticks = (proc / "stat").read_text().rsplit(")", 1)[1].split()[19]
+                owner_key = f"{pid}/{start_ticks}"
+                handoff.seek(0)
+                if handoff.read().strip() != owner_key:
+                    ignored = re.search(r"^SigIgn:\s*([\da-fA-F]+)", (proc / "status").read_text(), re.M)
+                    if ignored and int(ignored[1], 16) & (1 << (signal.SIGINT-1)):
+                        raise RuntimeError("The active coordinator ignores SIGINT; use its original notebook to stop it")
+                    signal.pidfd_send_signal(fd, signal.SIGINT)
+                    handoff.seek(0)
+                    handoff.truncate()
+                    handoff.write(owner_key)
+                    handoff.flush()
+                print(f"Handing off PID {pid}: its submitted batch jobs can finish and checkpoint. "
+                      f"Waiting for the output lock before starting {args.workers} processing slots.", flush=True)
+        except (FileNotFoundError, ProcessLookupError):
+            pass  # Previous owner exited before delivery.
+        finally:
+            os.close(fd)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return True
+
+
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--project", help="optional billing project override for gcloud storage")
     cli.add_argument("--out", type=Path, required=True)
     cli.add_argument("--chromosomes", nargs="+", type=int, choices=range(1,23), default=list(range(1,23)))
-    cli.add_argument("--workers", type=int, choices=range(1,7), default=4)
+    cli.add_argument("--threads", "--workers", dest="workers", type=int, choices=range(1,9), default=4,
+                     help="processing slots: up to six batch readers, then extra BCF decompression threads")
+    cli.add_argument("--handoff", action="store_true",
+                     help="on Linux, drain a running coordinator for this checkout/output before taking over")
     args = cli.parse_args()
     os.umask(0o077)
     args.out = args.out.resolve()
     args.out.mkdir(parents=True, exist_ok=True)
     with (args.out / ".lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        if not acquire_run_lock(lock, args):
+            return
         logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s",
                             handlers=[logging.FileHandler(args.out/"run.log"), logging.StreamHandler()])
         logging.info("method=%s parameters=%s versions cyvcf2=%s numpy=%s pysam=%s", METHOD, vars(args),
                      cyvcf2.__version__, np.__version__, pysam.__version__)
+        logging.info("Batch reader slots=%d; extra BCF decompression threads=%d",
+                     min(args.workers, len(LABELS)), max(0, args.workers-len(LABELS)))
         membership = None
         for chrom in dict.fromkeys(args.chromosomes):
             result = run_chrom(args, chrom, membership)
@@ -480,7 +568,8 @@ def main():
 if __name__ == "__main__":
     if sys.argv[1:2] == ["_summarize"]:
         logging.basicConfig(filename=sys.argv[7], level=logging.INFO, format="%(asctime)s %(message)s")
-        result = summarize("/dev/stdin", int(sys.argv[2]), Path(sys.argv[3]), Path(sys.argv[4]), sys.argv[5], int(sys.argv[8]))
+        result = summarize("/dev/stdin", int(sys.argv[2]), Path(sys.argv[3]), Path(sys.argv[4]), sys.argv[5],
+                           int(sys.argv[8]), int(sys.argv[9]) if len(sys.argv) > 9 else 0)
         Path(sys.argv[6]).write_text(json.dumps(result))
     else:
         main()
