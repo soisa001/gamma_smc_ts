@@ -102,8 +102,10 @@ def frequency_shard(task):
 def panel_shards(pops, args, sync):
     panel = args.sv_panel.expanduser().resolve()
     chroms = list(range(1, 22))
-    if (panel / "chr22").is_dir():
+    if (panel / "chr22" / "done.json").is_file():
         chroms.append(22)
+    if args.redecode_4500:
+        chroms = args.chromosomes
     for chrom in chroms:
         if not (panel / f"chr{chrom}" / "done.json").is_file():
             raise FileNotFoundError(f"Missing completed unified panel: {panel}/chr{chrom}/done.json")

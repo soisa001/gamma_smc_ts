@@ -140,7 +140,7 @@ def population(pop, args):
         markers = tmp if cloud else stage
         records = {}
         large = []
-        for chrom in CHROMS:
+        for chrom in args.chromosomes:
             suffix = "plot-input.json" if args.redecode_4500 else "complete.json"
             record = json.loads((markers / f"chr{chrom}.{suffix}").read_text())
             if check_record(record, pop, chrom) > TARGET:
@@ -153,6 +153,8 @@ def population(pop, args):
                      "chromosomes": {str(c): {k: r[k] for k in
                          ("sample_selection", "pairs_manifest", "summary", "bitmatrix")}
                          | {"decoder": r["contract"]["decoder"]} for c, r in records.items()}}
+        if args.redecode_4500:
+            signature["unified_inputs"] = {str(c): r["contract"]["input"] for c, r in records.items()}
         manifest = dest / "plot_manifest.json"
         names = ("tmrca_4500.tsv.gz", "tmrca_4500.png", "tmrca_4500.pdf")
         if manifest.is_file():
@@ -170,7 +172,7 @@ def population(pop, args):
         if cloud:
             sync(source, stage, pattern, args.project_args)
         with ThreadPoolExecutor(max_workers=args.threads) as pool:
-            pieces = list(pool.map(lambda c: chromosome_table(stage, records[c], c), CHROMS))
+            pieces = list(pool.map(lambda c: chromosome_table(stage, records[c], c), args.chromosomes))
         table = pd.concat(pieces, ignore_index=True)
         table.insert(0, "population", pop)
         if not table.frac_recent_4500.notna().any():
@@ -196,7 +198,7 @@ def main():
     parser.add_argument("--populations", choices=POPS, nargs="+")
     parser.add_argument("--sv-panel", type=Path, help="Completed unified popped + lenient Truvari panel root")
     parser.add_argument("--redecode-4500", action="store_true",
-                        help="Check saved decodes, then replay missing 4,500-year calls on this VM")
+                        help="Decode the merged --sv-panel at 4,500 years using population manifests from --source")
     args = parser.parse_args()
     cloud = args.source.startswith("gs://")
     args.project_args = ["--billing-project", args.billing_project] if args.billing_project else []
@@ -222,13 +224,16 @@ def main():
             parser.error("--redecode-4500 expects the original gs:// run as --source")
         import fcntl
         from replay_tmrca_4500 import prepare_replay
+    args.chromosomes = list(CHROMS)
         # Hold the lock until the dependent plots have finished reading the new tables.
         lock = (args.output / ".replay.lock").open("a")
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        args.source = prepare_replay(pops, args)
-    logging.info("source=%s output=%s populations=%s chromosomes=1-22 threads=%d "
+        if not args.sv_panel:
+            parser.error("--redecode-4500 requires the merged VCF directory via --sv-panel")
+        args.source, args.chromosomes = prepare_replay(pops, args)
+    logging.info("source=%s output=%s populations=%s chromosomes=%s threads=%d "
                  "pairs=%d step_bp=%d threshold_years=%d seed=%d", args.source,
-                 args.output.resolve(), pops, args.threads, TARGET, STEP, YEARS, SEED)
+                 args.output.resolve(), pops, args.chromosomes, args.threads, TARGET, STEP, YEARS, SEED)
     for pop in pops:
         population(pop, args)
     if args.sv_panel:

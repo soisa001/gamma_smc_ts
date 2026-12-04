@@ -31,5 +31,5 @@ exec "$uv_bin" run --frozen --python 3.11 --with pysam==0.24.1 \
     --with google-crc32c==1.8.0 --with isal==1.9.1 \
     python scripts/plot_workbench_tmrca_4500.py \
     --source gs://rw-migration-aou-rw-fa99430f/gamma_smc/results_10k \
-    --output "$HOME/gamma_smc_plots/tmrca_lt4500_10kb_10k_pairs" \
-    --sv-panel "${UNIFIED_ROOT:-$HOME/unified_popped_lenient_p70}" --threads 4 "$@"
+    --output "$HOME/gamma_smc_plots/tmrca_lt4500_10kb_10k_pairs_truvari" \
+    --sv-panel "${UNIFIED_ROOT:-$HOME/unified_popped_lenient_p70}" --redecode-4500 --threads 4 "$@"
