@@ -20,6 +20,7 @@ from time import monotonic
 import numpy as np
 from isal import igzip
 
+from sv_autosomes import AUTOSOMES
 from build_unified_sv_panel import info_dict, profile, write_tsv
 from median_sv_per_person import sample_header
 from phase_singletons import digest, identity, json_write
@@ -444,12 +445,12 @@ def main():
     parser.add_argument('--simple-only', action='store_true',
                         help='Summarize simple_DEL and simple_INS, reusing validated full-scan checkpoints')
     parser.add_argument('--jobs', type=int, choices=range(1,33), default=4)
-    parser.add_argument('--chromosomes', nargs='+', default=[f'chr{i}' for i in range(1,22)])
+    parser.add_argument('--chromosomes', nargs='+', default=AUTOSOMES)
     args = parser.parse_args()
     os.umask(0o077)
     chroms = args.chromosomes
-    if len(set(chroms)) != len(chroms) or not set(chroms) <= {f'chr{i}' for i in range(1,22)}:
-        parser.error('Expected distinct chromosomes from chr1 to chr21')
+    if len(set(chroms)) != len(chroms) or not set(chroms) <= set(AUTOSOMES):
+        parser.error('Select distinct chromosomes from chr1 through chr22')
     out = args.out or args.panel/'introgressed_sv_burden'
     if args.simple_only:
         out = out/'simple_only'

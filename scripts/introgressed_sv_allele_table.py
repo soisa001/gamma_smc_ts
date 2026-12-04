@@ -18,6 +18,7 @@ import shutil
 import numpy as np
 from aou_hmmix.analysis.phase13_common import ccre_features, gene_features
 from aou_hmmix.introgression import supported_introgressed_segment
+from sv_autosomes import AUTOSOMES
 from build_unified_sv_panel import info_dict, profile, write_tsv
 from introgressed_sv_burden import (STRIDE, carrier_slots, merge_intervals, read_cohort, sample_header,
                                     sv_lines, tract_arrays, tract_candidates)
@@ -189,18 +190,21 @@ def split_public(path, label, folder, chroms):
     key=dict(sha256=digest(path),chromosomes=chroms)
     marker=folder/f'{label}.json'
     files={c:folder/f'{c}.{label}.gz' for c in chroms}
+    pending=files.copy()
     if marker.is_file():
         saved=json.loads(marker.read_text())
-        if saved['inputs']==key and all(p.exists() and saved['outputs'].get(c)==digest(p) for c,p in files.items()):
-            return files
+        if saved['inputs'].get('sha256') == key['sha256']:
+            pending={c:p for c,p in files.items() if not p.exists() or saved['outputs'].get(c)!=digest(p)}
+            if not pending and saved['inputs']==key:
+                return files
     with ExitStack() as stack:
-        handles={c.encode():stack.enter_context(gzip.open(str(p)+'.partial','wb',compresslevel=1)) for c,p in files.items()}
+        handles={c.encode():stack.enter_context(gzip.open(str(p)+'.partial','wb',compresslevel=1)) for c,p in pending.items()}
         with gzip.open(path,'rb') as source:
             for line in source:
                 handle=handles.get(line.partition(b'\t')[0])
                 if handle is not None:
                     handle.write(line)
-    for p in files.values():
+    for p in pending.values():
         Path(str(p)+'.partial').replace(p)
     json_write(marker,dict(inputs=key,outputs={c:digest(p) for c,p in files.items()}))
     return files
@@ -320,11 +324,11 @@ def main():
     parser.add_argument('--gtf',type=Path,required=True)
     parser.add_argument('--ccre-bed',type=Path,required=True)
     parser.add_argument('--jobs',type=int,choices=range(1,33),default=4)
-    parser.add_argument('--chromosomes',nargs='+',default=[f'chr{i}' for i in range(1,22)])
+    parser.add_argument('--chromosomes',nargs='+',default=AUTOSOMES)
     args=parser.parse_args()
     chroms=args.chromosomes
-    if not chroms or len(set(chroms))!=len(chroms) or not set(chroms)<={f'chr{i}' for i in range(1,22)}:
-        parser.error('Expected distinct chr1ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã…â€œchr21')
+    if not chroms or len(set(chroms))!=len(chroms) or not set(chroms)<=set(AUTOSOMES):
+        parser.error('Select distinct chromosomes from chr1 through chr22')
     os.umask(0o077)
     out=args.out or args.panel/'introgressed_sv_allele_table'
     out.mkdir(exist_ok=True,parents=True)

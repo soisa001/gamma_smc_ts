@@ -1,6 +1,6 @@
 # Unified SV before/after comparison
 
-Run `scripts/unified_sv_before_after.py` with uv on the Workbench VM. It reads the existing pooled short- and long-allele panel for chr1â€“21 and writes to `~/unified_popped_lenient_p70/before_after_analysis`. Four chromosome workers are the default. Verified chromosome checkpoints resume independently.
+Run `scripts/unified_sv_before_after.py` with uv on the Workbench VM. It reads the existing pooled short- and long-allele panel for chr1-chr22 and writes to `~/unified_popped_lenient_p70/before_after_analysis`. Four chromosome workers are the default. Verified chromosome checkpoints resume independently.
 
 ## Which records are compared
 

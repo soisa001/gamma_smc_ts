@@ -20,6 +20,7 @@ import sys
 
 import pysam
 
+from sv_autosomes import AUTOSOMES
 import run_chr1_sv_merge as pilot
 from phased_sv_union import union_calls
 
@@ -222,7 +223,7 @@ if __name__ == '__main__':
     parser.add_argument('--batch-root', type=Path, required=True)
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--jobs', type=int, choices=range(1,5), default=4)
-    autosomes = [f'chr{i}' for i in range(1,22)]
+    autosomes = AUTOSOMES
     parser.add_argument('--chromosomes', nargs='+', choices=autosomes, default=autosomes)
     args = parser.parse_args()
     if len(set(args.chromosomes)) != len(args.chromosomes):

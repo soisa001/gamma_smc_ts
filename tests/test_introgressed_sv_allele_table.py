@@ -88,3 +88,16 @@ def test_wide_and_called_frequency_in_different_denominators(tmp_path):
         bins={(r['svtype'],r['population'],r['af_bin']):int(r['sv_alleles']) for r in csv.DictReader(f,delimiter='\t')}
     assert bins['INS','afr','AN=0']==1 and sum(v for (t,p,b),v in bins.items() if t=='ALL' and p=='all')==3
     assert 'Reused chr1' in subprocess.check_output(cmd,text=True)
+
+
+def test_extending_annotation_set_preserves_completed_chromosome(tmp_path):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+    from introgressed_sv_allele_table import split_public
+    source = put(tmp_path/'ccre.gz', 'chr1\t100\t200\nchr22\t300\t400\n')
+    dest = tmp_path/'resources'
+    short = split_public(source, 'ccre', dest, ['chr1'])
+    stamp = short['chr1'].stat().st_mtime_ns
+    files = split_public(source, 'ccre', dest, ['chr1','chr22'])
+    assert files['chr1'].stat().st_mtime_ns == stamp
+    with gzip.open(files['chr22'], 'rt') as f:
+        assert f.read() == 'chr22\t300\t400\n'

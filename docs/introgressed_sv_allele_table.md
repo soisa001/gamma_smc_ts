@@ -1,7 +1,7 @@
 # Introgressed SV allele tables on Workbench
 
 Run `bash scripts/run_introgressed_sv_allele_table_workbench.sh` from the unified-panel checkout.
-The defaults use chr1â€“21, four chromosome workers, the completed unified panel, and the ASHG matched cohort.
+The defaults use chr1-chr22, four chromosome workers, the completed unified panel, and the ASHG matched cohort.
 Chromosome checkpoints are reusable. Detailed rows remain on the VM under `~/unified_popped_lenient_p70/introgressed_sv_allele_table`.
 
 ## Row and coordinate definitions

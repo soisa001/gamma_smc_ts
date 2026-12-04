@@ -10,7 +10,7 @@ import pysam
 
 def test_counts_observed_carriers_before_taking_cohort_median(tmp_path):
     script = Path(__file__).resolve().parents[1]/'scripts/median_sv_per_person.py'
-    for i in range(1,22):
+    for i in range(1,23):
         chrom = f'chr{i}'
         folder = tmp_path/chrom
         folder.mkdir()
@@ -38,11 +38,11 @@ def test_counts_observed_carriers_before_taking_cohort_median(tmp_path):
             p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in (path,stats)}}))
     command=[sys.executable,str(script),'--jobs','2','--panel',str(tmp_path)]
     subprocess.run(command,check=True,capture_output=True)
-    with (tmp_path/'per_person_summary/chr1_21_medians.tsv').open() as f:
+    with (tmp_path/'per_person_summary/chr1_22_medians.tsv').open() as f:
         rows={r['sv_class']:r for r in csv.DictReader(f,delimiter='\t') if r['source']=='combined'}
-    assert float(rows['simple_INS']['median_SVs_carried'])==14
-    assert float(rows['simple_INS']['median_ALT_copies'])==21
+    assert float(rows['simple_INS']['median_SVs_carried'])==15
+    assert float(rows['simple_INS']['median_ALT_copies'])==22
     assert float(rows['symbolic_DEL']['median_SVs_carried'])==0
     assert int(rows['symbolic_DEL']['people_with_observed_ALT'])==1
-    assert float(rows['ALL']['median_SVs_carried'])==14
-    assert int(rows['ALL']['panel_records'])==42
+    assert float(rows['ALL']['median_SVs_carried'])==15
+    assert int(rows['ALL']['panel_records'])==44

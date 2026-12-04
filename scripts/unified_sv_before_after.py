@@ -16,6 +16,7 @@ from pathlib import Path
 import numpy as np
 import pysam
 
+from sv_autosomes import AUTOSOMES
 from build_unified_sv_panel import CUT, info_dict, profile, write_tsv
 from introgressed_sv_burden import carrier_slots, read_cohort, sample_header, sv_lines, tract_arrays, tract_candidates
 from introgressed_sv_segments import Alleles, GROUP, hash_value
@@ -344,11 +345,11 @@ def main():
     parser.add_argument('--ashg',type=Path,default=Path.home()/'ashg_revised')
     parser.add_argument('--out',type=Path)
     parser.add_argument('--jobs',type=int,choices=range(1,33),default=4)
-    parser.add_argument('--chromosomes',nargs='+',default=[f'chr{i}' for i in range(1,22)])
+    parser.add_argument('--chromosomes',nargs='+',default=AUTOSOMES)
     args=parser.parse_args()
     chroms=args.chromosomes
-    if len(set(chroms))!=len(chroms) or not set(chroms)<={f'chr{i}' for i in range(1,22)}:
-        parser.error('Expected distinct chromosomes from chr1 to chr21')
+    if len(set(chroms))!=len(chroms) or not set(chroms)<=set(AUTOSOMES):
+        parser.error('Select distinct chromosomes from chr1 through chr22')
     os.umask(0o077)
     out=args.out or args.panel/'before_after_analysis'
     out.mkdir(exist_ok=True,parents=True)

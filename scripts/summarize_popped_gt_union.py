@@ -14,6 +14,7 @@ from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import pysam
+from sv_autosomes import AUTOSOMES
 from inspect_sv_representation import describe
 from phase_singletons import digest, identity, json_write
 
@@ -107,7 +108,7 @@ def write_table(out, rows):
             line[kind+'_pct_removed'] = f"{100*row[kind+'_removed']/start:.2f}" if start else 'NA'
         line.update({k:v for k,v in row.items() if k.startswith('complex') or k=='GT_changed'})
         result.append(line)
-    path = out/'chr1_21_summary.tsv'
+    path = out/'chr1_22_summary.tsv'
     tmp = path.with_suffix('.tmp')
     with tmp.open('w', newline='') as f:
         writer = csv.DictWriter(f,fieldnames=list(result[0]),delimiter='\t')
@@ -125,7 +126,7 @@ if __name__ == '__main__':
     p.add_argument('--jobs',type=int,choices=range(1,5),default=4)
     args = p.parse_args()
     os.umask(0o077)
-    chroms = [f'chr{i}' for i in range(1,22)]
+    chroms = AUTOSOMES
     missing = [c for c in chroms if not (args.repaired/c/'done.json').is_file()]
     if missing:
         p.exit(1, 'Waiting for completed repairs: '+', '.join(missing)+'\n')

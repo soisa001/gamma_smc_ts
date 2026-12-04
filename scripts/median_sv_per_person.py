@@ -16,6 +16,7 @@ import re
 import numpy as np
 import pysam
 
+from sv_autosomes import AUTOSOMES
 from build_unified_sv_panel import info_dict, profile, write_tsv
 from phase_singletons import digest, identity
 
@@ -129,7 +130,7 @@ if __name__ == '__main__':
     parser.add_argument('--jobs',type=int,choices=range(1,5),default=4)
     args = parser.parse_args()
     os.umask(0o077)
-    chroms = [f'chr{i}' for i in range(1,22)]
+    chroms = AUTOSOMES
     missing = [c for c in chroms if not (args.panel/c/'done.json').is_file()]
     if missing:
         parser.error('Missing completed panel: '+', '.join(missing))
@@ -140,7 +141,7 @@ if __name__ == '__main__':
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         with ProcessPoolExecutor(max_workers=args.jobs) as pool:
             rows = list(summarize(pool.map(count_chr,[(args.panel,out,c,sha) for c in chroms]),len(names)))
-        target = out/'chr1_21_medians.tsv'
+        target = out/'chr1_22_medians.tsv'
         write_tsv(target,rows)
         print('sv_class\tmedian_SVs_carried\tp25\tp75\tmedian_ALT_copies')
         for row in rows:

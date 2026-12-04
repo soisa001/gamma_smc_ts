@@ -2,7 +2,7 @@
 set -euo pipefail
 umask 077
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
-base="$HOME/ashg_revised"
+base="${ASHG_ROOT:-$HOME/ashg_revised}"
 original="${POPPED_FULL_ROOT:-$HOME/popped_full_same_original_pos_p70}"
 fixed="${REPAIRED_ROOT:-$HOME/popped_full_same_original_pos_p70_gt_union}"
 long="${LENIENT_RUN:-$base/v3_lenient_recollapse_same_start_90_70}"
@@ -22,10 +22,10 @@ if [[ -z "$uv_bin" ]]; then
     uv_bin=.tools/uv-bin/uv
 fi
 chroms=("$@")
-if (( ! ${#chroms[@]} )); then chroms=(chr{1..21}); fi
+if (( ! ${#chroms[@]} )); then chroms=(chr{1..22}); fi
 merge=(); repair=()
 for c in "${chroms[@]}"; do
-    [[ "$c" =~ ^chr([1-9]|1[0-9]|2[01])$ ]] || exit 2
+    [[ "$c" =~ ^chr([1-9]|1[0-9]|2[0-2])$ ]] || exit 2
     if [[ ! -s "$original/$c/final/done.json" || ! -s "$original/$c/final/old_to_new.jsonl.gz" ]]; then merge+=("$c"); fi
     if [[ ! -s "$fixed/$c/done.json" || ! -s "$fixed/$c/$c.popped.samepos.p70.gt_union.vcf.gz" ]]; then repair+=("$c"); fi
 done

@@ -21,6 +21,7 @@ import subprocess
 import sys
 
 import pysam
+from sv_autosomes import AUTOSOMES
 import run_chr1_sv_merge as pilot
 from inspect_sv_representation import describe
 from phase_singletons import digest, json_write
@@ -415,12 +416,12 @@ def main():
     p.add_argument('--repaired',type=Path,default=Path.home()/'popped_full_same_original_pos_p70_gt_union')
     p.add_argument('--long',type=Path,default=Path.home()/'ashg_revised/v3_lenient_recollapse_same_start_90_70')
     p.add_argument('--out',type=Path,default=Path.home()/'unified_popped_lenient_p70')
-    p.add_argument('--chromosomes',nargs='+',default=[f'chr{i}' for i in range(1,22)])
+    p.add_argument('--chromosomes',nargs='+',default=AUTOSOMES)
     p.add_argument('--jobs',type=int,choices=range(1,5),default=4)
     p.add_argument('--recover-short',action='store_true',help='Resume original merge/repair if its required files fail validation')
     args=p.parse_args()
-    if len(set(args.chromosomes))!=len(args.chromosomes) or any(c not in [f'chr{i}' for i in range(1,22)] for c in args.chromosomes):
-        p.error('Select distinct chromosomes from chr1 through chr21')
+    if len(set(args.chromosomes))!=len(args.chromosomes) or any(c not in AUTOSOMES for c in args.chromosomes):
+        p.error('Select distinct chromosomes from chr1 through chr22')
     os.umask(0o077); args.out.mkdir(parents=True,exist_ok=True)
     with (args.out/'.lock').open('a') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)

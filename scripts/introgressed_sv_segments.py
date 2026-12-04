@@ -14,6 +14,7 @@ from pathlib import Path
 
 import numpy as np
 
+from sv_autosomes import AUTOSOMES
 from build_unified_sv_panel import info_dict, profile, union_bp, write_tsv
 from introgressed_sv_burden import (STRIDE, carrier_slots, read_cohort, sample_header, sv_lines,
                                     tract_arrays, tract_candidates)
@@ -194,8 +195,14 @@ def summarize(out, results, n, panel_n):
                               unresolved_matched_ALT_copies=c['unresolved_matched_ALT_copies'],
                               records_without_usable_location=c['records_without_usable_location']))
         allele_rows.extend(dict(sv_type=group, carrier_scope=s, **alleles[group,s]) for s in STRATA)
+    combined_rows = []
+    for scope in STRATA:
+        insertions = alleles['INS',scope]['alleles']
+        deletions = alleles['DEL',scope]['alleles']
+        combined_rows.append(dict(carrier_scope=scope, INS_including_DUP=insertions, DEL=deletions,
+                                  INS_plus_DEL=insertions+deletions, all_SVs=alleles['ALL',scope]['alleles']))
     for filename, table in [('segments.tsv',segment_rows), ('mean_per_person.tsv',mean_rows),
-                            ('alleles_and_bp.tsv',allele_rows)]:
+                            ('alleles_and_bp.tsv',allele_rows), ('ins_del_counts.tsv',combined_rows)]:
         write_tsv(out/filename, table)
         print(f'\n{filename}')
         print((out/filename).read_text().rstrip())
@@ -207,11 +214,11 @@ def main():
     parser.add_argument('--ashg', type=Path, default=Path.home()/'ashg_revised')
     parser.add_argument('--out', type=Path)
     parser.add_argument('--jobs', type=int, choices=range(1,33), default=4)
-    parser.add_argument('--chromosomes', nargs='+', default=[f'chr{i}' for i in range(1,22)])
+    parser.add_argument('--chromosomes', nargs='+', default=AUTOSOMES)
     args = parser.parse_args()
     chroms = args.chromosomes
-    if len(set(chroms)) != len(chroms) or not set(chroms) <= {f'chr{i}' for i in range(1,22)}:
-        parser.error('Expected distinct chromosomes in chr1Ã¢â‚¬â€œchr21')
+    if len(set(chroms)) != len(chroms) or not set(chroms) <= set(AUTOSOMES):
+        parser.error('Select distinct chromosomes from chr1 through chr22')
     os.umask(0o077)
     out = args.out or args.panel/'introgressed_sv_segment_summary'
     out.mkdir(parents=True, exist_ok=True)

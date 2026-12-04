@@ -1,4 +1,4 @@
-# Full chr1–chr21 popped callsets with same-original-position SV merging
+# Full chr1-chr22 popped callsets with same-original-position SV merging
 
 This workflow follows the final position/representation policy, which differs
 from the earlier same-**trimmed**-position trial. It does not alter those trials.

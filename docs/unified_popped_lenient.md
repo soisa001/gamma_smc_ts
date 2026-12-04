@@ -1,11 +1,20 @@
 # Unified popped and lenient panel
 
 Run `bash scripts/run_unified_sv_panel_workbench.sh` from a Linux Workbench checkout.
-Default inputs are the completed chr1–21 popped merge and genotype repair under HOME
+Default inputs are the completed chr1-chr22 popped merge and genotype repair under HOME
 and `~/ashg_revised/v3_lenient_recollapse_same_start_90_70`. Default output is
 `~/unified_popped_lenient_p70`. The launcher can take chromosome names for a trial.
 Use a separate UNIFIED_ROOT for a subset so the aggregate tables always describe
 the chromosomes requested in that invocation. JOBS defaults to four.
+
+For a complete chr1-chr22 refresh, run `bash scripts/run_autosomal_sv_reports_workbench.sh` in the
+Workbench checkout. This runs the panel, popped GT repair summary, per-person and haplotype burden,
+segment counts, per-allele annotations and frequencies, before/after tables and AF plots, and
+historical and long-tier comparisons. The full run logs to `autosomal_reports.log` in the unified
+output directory. Rerun the same command to resume from completed chromosome checkpoints.
+`introgressed_sv_segment_summary/ins_del_counts.tsv` includes combined INS + DEL counts by
+carrier scope (INS includes DUP). `long_tier_bp_audit/historical_simple_allele_counts.tsv`
+compares simple INS, DEL and their sum in the historical and current tract-positive sets.
 
 The repaired popped VCF supplies all small variants, and its retained SV
 representatives through exactly 10,000 bp. For literal alleles the cutoff is

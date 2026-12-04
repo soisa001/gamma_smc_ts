@@ -137,3 +137,57 @@ def test_historical_size_boundary_and_chr_filter(tmp_path):
     assert old["chr1"][audit.METRICS[1]]["incremental_long_bp"] == 10000
     assert old["chr1"][audit.METRICS[1]]["short_alleles"] == 1
     assert audit.summed(old.values(), audit.METRICS[0])["combined_bp"] == 20000
+
+
+def test_all_autosomes_include_chr22_once_in_historical_and_current_counts(tmp_path, monkeypatch):
+    panel, ashg, hist = (tmp_path / n for n in ("panel", "ashg", "historical"))
+    cohort = ashg / "00_inputs" / "cohort.tsv"
+    cohort.parent.mkdir(parents=True)
+    cohort.write_text("sample_index\tsample_id\n0\ta\n")
+    cohort_sha = audit.digest(cohort)
+    audit.json_write(cohort.parent / "complete.json", {"outputs": {cohort.name: cohort_sha}})
+    tracks = ashg / "01_hotspots" / "arrays"
+    tracks.mkdir(parents=True)
+    tracks_sha = {}
+    # Only chr22 carries an SV. A 21-chromosome reduction would silently return zero.
+    chroms = [f"chr{i}" for i in range(1, 23)]
+    for c in chroms:
+        track = tracks / f"{c}.tracts.tsv.gz"
+        with gzip.open(track, "wt") as f:
+            f.write(f"sample_index\thap\tchrom\tstart\tend\tlength_bp\n0\t1\t{c}\t0\t1000\t1000\n")
+        tracks_sha["arrays/" + track.name] = audit.digest(track)
+        folder = panel / c
+        folder.mkdir(parents=True)
+        path = folder / f"{c}.unified.vcf.gz"
+        with pysam.BGZFile(str(path), "w") as f:
+            f.write((f"##fileformat=VCFv4.2\n##contig=<ID={c},length=100000>\n"
+                     "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ta\n").encode())
+            if c == "chr22":
+                for pos, ref, alt, key in [(100,"A","A"+"G"*10001,"L.ins"),(200,"A"+"T"*50,"A","P.del")]:
+                    f.write(f"{c}\t{pos}\t.\t{ref}\t{alt}\t.\tPASS\tUP_KEY={key}\tGT\t1|0\n".encode())
+        stats = folder / "stats.json"
+        audit.json_write(stats, {"rows":[dict(source="combined",sv_class="simple_INS",
+                        unique_allele_keys=int(c=="chr22"),allele_records=int(c=="chr22"))]})
+        audit.json_write(folder / "done.json", {"artifacts":{p.name:audit.digest(p) for p in [path,stats]}})
+    audit.json_write(tracks.parent / "complete.json", {"outputs":tracks_sha})
+    hist.mkdir()
+    events = hist / "unique_sv_events.tsv"
+    events.write_text("chrom\tcategory\tbreakpoint_start\tbreakpoint_end\tsv_length_bp\n"
+                      "chr22\tpure_literal_DEL\t200\t250\t50\n")
+    lengths = hist / "per_chromosome.tsv"
+    lengths.write_text("chrom\tpure_insertion_allele_length_sum_bp\texact_deleted_reference_bp\n"
+                       +"".join(f"{c}\t0\t{50 if c=='chr22' else 0}\n" for c in chroms))
+    audit.json_write(hist/"complete.json", {"contract":{"cohort_sha256":cohort_sha},
+                     "outputs":{p.name:audit.digest(p) for p in [events,lengths]}})
+    monkeypatch.setattr(sys, "argv", ["audit", "--panel", str(panel), "--ashg", str(ashg),
+                                     "--historical", str(hist), "--jobs", "2"])
+    audit.main()
+    out = panel / "long_tier_bp_audit"
+    with (out/"historical_simple_allele_counts.tsv").open() as f:
+        counts = {r["sv_type"]:r for r in csv.DictReader(f, delimiter="\t")}
+    total = counts["INS+DEL"]
+    assert [int(total[k]) for k in ("historical","current_popped","current_lenient","current_combined","change")] == [1,1,1,2,1]
+    with (out/"historical_comparison.tsv").open() as f:
+        spans = {r["metric"]:r for r in csv.DictReader(f, delimiter="\t")}
+    assert spans["simple_DEL_deleted_bp"]["historical_chr1_22_bp"] == "50"
+    assert spans["simple_INS_inserted_bp"]["current_lenient_increment_bp"] == "10001"

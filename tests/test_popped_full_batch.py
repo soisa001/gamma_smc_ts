@@ -34,7 +34,7 @@ class FullBatchTests(unittest.TestCase):
                 (700,'ins50','A','A'+'C'*50,2),
                 (800,'multiallelic','A','C,G',0),
             ]
-            for chrom in ('chr1','chr2'):
+            for chrom in ('chr1','chr22'):
                 header = ('##fileformat=VCFv4.2\n'+f'##contig=<ID={chrom}>\n'+
                     '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n'+
                     '#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ta\tb\tc\n')
@@ -46,7 +46,7 @@ class FullBatchTests(unittest.TestCase):
                 subprocess.run([bcftools,'index',str(inputs/f'{chrom}.bcf')],check=True,capture_output=True)
             out = root/'run'
             cmd = [sys.executable,str(ROOT/'scripts/run_popped_full_batch.py'),'--root',str(out),
-                '--input-template',str(inputs/'{chrom}.bcf'),'--chromosomes','chr1','chr2',
+                '--input-template',str(inputs/'{chrom}.bcf'),'--chromosomes','chr1','chr22',
                 '--jobs','2','--memory-gb','8','--bcftools',bcftools]
             def run():
                 result = subprocess.run(cmd,text=True,capture_output=True)
@@ -78,7 +78,11 @@ class FullBatchTests(unittest.TestCase):
                     self.assertEqual(min(len(fields[3]),len(fields[4])),1)
                     self.assertNotIn('PM_ORIG_POS',fields[7])
                     self.assertEqual(fields[8:],native[row['representative_working_id']].split('\t')[8:])
-            self.assertEqual(records(inputs/'chr2.bcf'),records(out/'chr2/final/chr2.popped.samepos.p70.vcf.gz'))
+            self.assertEqual(records(inputs/'chr22.bcf'),records(out/'chr22/final/chr22.popped.samepos.p70.vcf.gz'))
+            subprocess.run([sys.executable,str(ROOT/'scripts/run_popped_full_batch.py'),'--root',str(out),
+                            '--phase','summary','--chromosomes','chr1','chr22'],check=True)
+            self.assertEqual({r['chrom'] for r in json.loads((out/'batch_status.json').read_text())['completed']},
+                             {'chr1','chr22'})
             marker = out/'chr1/final/done.json'
             stamp = marker.stat().st_mtime_ns
             run()

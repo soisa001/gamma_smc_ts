@@ -16,6 +16,7 @@ from pathlib import Path
 
 import numpy as np
 
+from sv_autosomes import AUTOSOMES
 from build_unified_sv_panel import CUT, info_dict, profile, union_bp, write_tsv
 from introgressed_sv_burden import (
     carrier_slots,
@@ -278,7 +279,7 @@ def main():
     os.umask(0o077)
     out = args.panel / "long_tier_bp_audit"
     out.mkdir(exist_ok=True)
-    chroms = [f"chr{i}" for i in range(1, 22)]
+    chroms = AUTOSOMES
     with (out / ".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         hist = args.historical or args.ashg / "25_sv_segment_manhattan/sv_basepair_burden"
@@ -305,15 +306,21 @@ def main():
             same_cohort = historical_cohort == cohort_sha
             print(f"Historical and current tract cohort manifests match: {same_cohort}")
             comparison = []
+            counts = []
             for m in METRICS[:2]:
                 past = summed([old[c] for c in chroms], m)
                 now = curr["at_least_once"][m]
+                previous = past["short_alleles"] + past["long_alleles"]
+                current = now["short_alleles"] + now["long_alleles"]
+                counts.append(dict(sv_type=m.split("_")[1], historical=previous,
+                                   current_popped=now["short_alleles"], current_lenient=now["long_alleles"],
+                                   current_combined=current, change=current-previous))
                 comparison.append(
                     dict(
                         metric=m,
                         same_tract_cohort_manifest=same_cohort,
                         historical_all_chrom_bp=summed(old.values(), m)["combined_bp"],
-                        historical_chr1_21_bp=past["combined_bp"],
+                        historical_chr1_22_bp=past["combined_bp"],
                         historical_gt10k_alleles=past["long_alleles"],
                         historical_le10k_bp=past["short_bp"],
                         historical_gt10k_increment_bp=past["incremental_long_bp"],
@@ -327,15 +334,20 @@ def main():
                         - past["incremental_long_bp"],
                     )
                 )
+            counts.append(dict(sv_type="INS+DEL", **{
+                k:sum(row[k] for row in counts) for k in counts[0] if k != "sv_type"}))
+            write_tsv(out / "historical_simple_allele_counts.tsv", counts)
+            print((out / "historical_simple_allele_counts.tsv").read_text())
             write_tsv(out / "historical_comparison.tsv", comparison)
             print((out / "historical_comparison.tsv").read_text())
             for row in comparison:
                 print(
                     f"{row['metric']}: removing the lenient tier removes "
                     f"{row['current_lenient_increment_bp']:,} bp. The popped tier alone differs "
-                    f"from the original chr1â€“21 total by {row['popped_minus_historical_total_bp']:+,} bp."
+                    f"from the original chr1-22 total by {row['popped_minus_historical_total_bp']:+,} bp."
                 )
         else:
+            (out / "historical_simple_allele_counts.tsv").unlink(missing_ok=True)
             (out / "historical_comparison.tsv").unlink(missing_ok=True)
             print(f"Historical event file unavailable in {hist}; current tier contributions are complete.")
         json_write(

@@ -25,6 +25,7 @@ import time
 
 import pysam
 
+from sv_autosomes import AUTOSOMES
 import run_chr1_sv_merge as pilot
 import run_popped_simple_sv as simple
 
@@ -366,20 +367,20 @@ def worker(options, chrom):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--root',type=Path,required=True)
-    parser.add_argument('--chromosomes',nargs='+',default=[f'chr{i}' for i in range(1,22)])
+    parser.add_argument('--chromosomes',nargs='+',default=AUTOSOMES)
     parser.add_argument('--jobs',type=int,default=4)
     parser.add_argument('--memory-gb',type=int,default=26)
     parser.add_argument('--source-template',default=TEMPLATE)
     parser.add_argument('--input-template',help='Optional local indexed popped file path containing {chrom}')
-    parser.add_argument('--phase',choices=['stage','prepare','merge','finalize','all'],default='all')
+    parser.add_argument('--phase',choices=['stage','prepare','merge','finalize','summary','all'],default='all')
     parser.add_argument('--bcftools',default=os.environ.get('BCFTOOLS_BIN','bcftools'))
     parser.add_argument('--gcloud',default='gcloud')
     parser.add_argument('--billing-project',default=None)
     options = parser.parse_args()
     if not 1<=options.jobs<=4 or options.memory_gb<4*options.jobs:
         parser.error('Use 1–4 jobs and at least 4 GB budget per job')
-    if len(set(options.chromosomes))!=len(options.chromosomes) or not set(options.chromosomes)<={f'chr{i}' for i in range(1,22)}:
-        parser.error('Select unique chromosomes from chr1–chr21')
+    if len(set(options.chromosomes))!=len(options.chromosomes) or not set(options.chromosomes)<=set(AUTOSOMES):
+        parser.error('Select distinct chromosomes from chr1 through chr22')
     if importlib.metadata.version('truvari')!='5.5.0':
         raise ValueError('Requires Truvari 5.5.0')
     options.root = options.root.resolve(); options.root.mkdir(parents=True,exist_ok=True)
@@ -387,17 +388,30 @@ def main():
     with open(options.root/'.batch.lock','a') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         rows, failed = [], []
-        with ProcessPoolExecutor(max_workers=options.jobs) as pool:
-            futures = {pool.submit(worker,options,ch):ch for ch in options.chromosomes}
-            for future in as_completed(futures):
-                try:
-                    rows.append(future.result())
-                except Exception as error:
-                    failed.append(futures[future]); print(str(error),file=sys.stderr,flush=True)
-                pilot.common.json_write(options.root/'batch_status.json',dict(completed=rows,failed=failed))
+        if options.phase == 'summary':
+            for chrom in options.chromosomes:
+                directory = options.root/chrom/'final'
+                receipt = json.loads((directory/'done.json').read_text())
+                path = directory/'summary.json'
+                if pilot.common.digest(path) != receipt['artifacts'][path.name]:
+                    raise ValueError(f'{chrom}: final summary checksum mismatch')
+                row = json.loads(path.read_text())
+                if row['chrom'] != chrom or row['policy'] != POLICY:
+                    raise ValueError(f'{chrom}: unexpected chromosome or merge policy')
+                rows.append(row)
+            pilot.common.json_write(options.root/'batch_status.json',dict(completed=rows,failed=[]))
+        else:
+            with ProcessPoolExecutor(max_workers=options.jobs) as pool:
+                futures = {pool.submit(worker,options,ch):ch for ch in options.chromosomes}
+                for future in as_completed(futures):
+                    try:
+                        rows.append(future.result())
+                    except Exception as error:
+                        failed.append(futures[future]); print(str(error),file=sys.stderr,flush=True)
+                    pilot.common.json_write(options.root/'batch_status.json',dict(completed=rows,failed=failed))
         if failed:
             raise SystemExit('Failed chromosomes: '+', '.join(failed)+'; completed phases are reusable')
-        if options.phase in ('all','finalize'):
+        if options.phase in ('all','finalize','summary'):
             comparison = []
             for row in sorted(rows,key=lambda x:int(x['chrom'][3:])):
                 for kind in (*simple.KINDS,'TOTAL'):

@@ -24,7 +24,7 @@ def test_segment_occupancy_means_and_exclusive_bp(tmp_path):
     root = ashg/'01_hotspots'
     (root/'arrays').mkdir(parents=True)
     tracts = []
-    for chrom in ('chr1','chr2'):
+    for chrom in ('chr1','chr22'):
         t = root/'arrays'/f'{chrom}.tracts.tsv.gz'
         tracts.append(t)
         with gzip.open(t,'wt') as f:
@@ -59,7 +59,7 @@ def test_segment_occupancy_means_and_exclusive_bp(tmp_path):
                            ('symbolic_INS',1,2),('symbolic_INV',1,1),('complex',1,1)]]}))
         certify(folder, [p,stats],'done.json','artifacts')
     certify(root,tracts,'complete.json','outputs')
-    cmd=[sys.executable,str(script),'--panel',str(panel),'--ashg',str(ashg),'--chromosomes','chr1','chr2','--jobs','2']
+    cmd=[sys.executable,str(script),'--panel',str(panel),'--ashg',str(ashg),'--chromosomes','chr1','chr22','--jobs','2']
     subprocess.run(cmd,check=True)
     out=panel/'introgressed_sv_segment_summary'
     def table(name):
@@ -83,4 +83,7 @@ def test_segment_occupancy_means_and_exclusive_bp(tmp_path):
     assert alleles['INS','only_introgressed_full_panel']['alleles']=='2'
     assert alleles['DEL','introgressed_at_least_once']['unique_reference_span_bp']=='120'
     assert alleles['DEL','only_introgressed_full_panel']['unique_reference_span_bp']=='90'
-    assert 'Reused chr2' in subprocess.check_output(cmd,text=True)
+    joint = {r['carrier_scope']:r for r in table('ins_del_counts.tsv')}
+    scope = 'introgressed_at_least_once'
+    assert int(joint[scope]['INS_plus_DEL']) == sum(int(alleles[k,scope]['alleles']) for k in ('INS','DEL'))
+    assert 'Reused chr22' in subprocess.check_output(cmd,text=True)
