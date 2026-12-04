@@ -193,6 +193,7 @@ def main():
     parser.add_argument("--billing-project", help="Optional explicit gcloud billing project override")
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--populations", choices=POPS, nargs="+")
+    parser.add_argument("--sv-panel", type=Path, help="Completed unified popped + lenient Truvari panel root")
     args = parser.parse_args()
     cloud = args.source.startswith("gs://")
     args.project_args = ["--billing-project", args.billing_project] if args.billing_project else []
@@ -218,6 +219,10 @@ def main():
                  args.output.resolve(), pops, args.threads, TARGET, STEP, YEARS, SEED)
     for pop in pops:
         population(pop, args)
+    if args.sv_panel:
+        from tmrca_sv_frequency import write_sv_plots
+        from tmrca_truvari_panel import panel_shards
+        write_sv_plots(pops, args, digest, panel_shards(pops, args, sync))
 
 
 if __name__ == "__main__":

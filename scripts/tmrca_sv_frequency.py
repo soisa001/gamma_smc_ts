@@ -1,0 +1,191 @@
+"""Annotate the saved TMRCA grid with population-specific SV allele frequencies."""
+
+import heapq
+import json
+import logging
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import matplotlib as mpl
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+
+FLANK = 5_000
+STEP = 10_000
+ZOOM = .05
+AF_COLORS = mpl.colors.LinearSegmentedColormap.from_list(
+    "sv_af", ["#314695", "#40a8de", "#67bd93", "#ffe46a", "#fa913f", "#bd2427"])
+AF_SCALE = mpl.colors.Normalize(0, 1)
+UNMEASURED = "#b7b7b7"
+
+
+def read_sv_table(path, populations):
+    cols = ["chrom", "start", "end", "panel_key", *["af_" + p.lower() for p in populations]]
+    frame = pd.read_csv(path, sep="\t", usecols=cols, dtype={"panel_key": "string"})
+    chrom = frame.chrom.astype(str).str.removeprefix("chr")
+    keep = chrom.isin([str(i) for i in range(1, 23)])
+    frame = frame.loc[keep].copy()
+    frame["chrom"] = chrom[keep].astype(int)
+    if frame.empty:
+        raise ValueError(f"{path}: no autosomal SV records")
+    if (not all(pd.api.types.is_integer_dtype(frame[c]) for c in ("start", "end"))
+            or (frame.start < 0).any() or (frame.end <= frame.start).any()):
+        raise ValueError(f"{path}: expected nonempty zero-based half-open SV intervals")
+    if frame.panel_key.isna().any() or frame.duplicated(["chrom", "panel_key"]).any():
+        raise ValueError(f"{path}: missing or repeated SV key within a chromosome")
+    for col in cols[4:]:
+        frame[col] = pd.to_numeric(frame[col], errors="raise")
+        if not frame[col].dropna().between(0, 1).all():
+            raise ValueError(f"{path}: {col} has values outside [0, 1]")
+    return frame.sort_values(["chrom", "start", "panel_key"])
+
+
+def annotate_chromosome(grid, variants, column):
+    """Sweep point-centered half-open windows and retain the highest callable AF."""
+    grid = grid.copy()
+    centers = grid.position_0based.to_numpy()
+    left = np.maximum(0, centers - FLANK)
+    right = centers + FLANK
+    grid["window_start_0based"] = left
+    grid["window_end_exclusive"] = right
+    size = len(grid)
+    maximum = np.full(size, np.nan)
+    keys = np.full(size, None, dtype=object)
+    starts = variants.start.to_numpy()
+    ends = variants.end.to_numpy()
+    af = variants[column].to_numpy(dtype=float)
+    ids = variants.panel_key.to_numpy()
+    # With half-open coordinates, touching endpoints are adjacent, not overlapping.
+    overlaps = np.searchsorted(starts, right) - np.searchsorted(np.sort(ends), left, side="right")
+    pending = []
+    i = 0
+    for row, (lo, hi) in enumerate(zip(left, right)):
+        while i < len(starts) and starts[i] < hi:
+            if np.isfinite(af[i]) and ends[i] > lo:
+                heapq.heappush(pending, (-af[i], ids[i], ends[i]))
+            i += 1
+        while pending and pending[0][2] <= lo:
+            heapq.heappop(pending)
+        if pending:
+            neg_af, keys[row], _ = pending[0]
+            maximum[row] = -neg_af
+    grid["n_overlapping_sv"] = overlaps
+    grid["sv_status"] = np.where(np.isfinite(maximum), "measured",
+                                np.where(overlaps > 0, "missing_af", "no_overlap"))
+    if variants.empty:
+        grid["sv_status"] = "chromosome_absent_from_table"
+        grid["n_overlapping_sv"] = pd.NA
+    grid["max_sv_af"] = maximum
+    grid["max_sv_panel_key"] = keys
+    return grid
+
+
+def save(fig, dest, stem):
+    for suffix in ("png", "pdf"):
+        fig.savefig(dest / f"{stem}.{suffix}", dpi=240)
+    plt.close(fig)
+
+
+def manhattan(table, pop, dest):
+    fig, ax = plt.subplots(figsize=(11, 6), layout="constrained")
+    offset, ticks = 0, []
+    for chrom, group in table.groupby("chromosome", sort=True):
+        pos = group.position_0based.to_numpy()
+        width = pos[-1] + STEP
+        if chrom % 2 == 0:
+            ax.axvspan(offset, offset + width, color="#f3f4f6", zorder=0)
+        ranked = group.sort_values("max_sv_af", na_position="first", kind="stable")
+        af = ranked.max_sv_af.to_numpy()
+        colors = AF_COLORS(AF_SCALE(af))
+        colors[~np.isfinite(af)] = mpl.colors.to_rgba(UNMEASURED)
+        ax.scatter(offset + ranked.position_0based, ranked.frac_recent_4500, c=colors,
+                   s=2, linewidths=0, rasterized=False)
+        ticks.append(offset + width / 2)
+        offset += width
+    ax.set_xticks(ticks, table.chromosome.unique(), rotation=90, fontsize=12)
+    ax.set(xlim=(0, offset), xlabel="Chromosome", ylabel="Fraction of valid pairs")
+    fig.suptitle(f"{pop}   |   Pairwise TMRCA < 4,500 years")
+    ax.set_ylim(0, max(.0001, 1.05 * table.frac_recent_4500.max()))
+    bar = fig.colorbar(mpl.cm.ScalarMappable(norm=AF_SCALE, cmap=AF_COLORS), ax=ax,
+                       location="top", shrink=.72, aspect=55, pad=.11)
+    bar.set_label("Highest overlapping SV allele frequency")
+    bar.solids.set_rasterized(False)
+    ax.plot([], [], "o", color=UNMEASURED, label="No measured SV frequency")
+    ax.legend(loc="lower center", bbox_to_anchor=(.5, 1.0), frameon=False, fontsize=12)
+    ax.spines[["top", "right"]].set_visible(False)
+    save(fig, dest, "tmrca_4500_by_sv_af")
+
+
+def heatmap(table, pop, dest):
+    points = table[["frac_recent_4500", "max_sv_af"]].dropna()
+    yedges = np.linspace(0, 1, 51)
+    xedges = np.linspace(0, 1, 401)
+    counts = np.histogram2d(points.frac_recent_4500, points.max_sv_af,
+                            bins=(xedges, yedges))[0].T
+    norm = mpl.colors.LogNorm(vmin=1, vmax=max(2, counts.max()))
+    fig, axes = plt.subplots(1, 2, figsize=(11, 6), sharey=True, layout="constrained")
+    for ax, xmax, label in zip(axes, (ZOOM, 1), ("Low TMRCA fractions", "Full range")):
+        # Compute the zoom separately so points exactly at 0.05 enter its last bin.
+        edges = xedges[xedges <= xmax]
+        zoom_points = points.loc[points.frac_recent_4500 <= xmax]
+        values = (counts if xmax == 1 else np.histogram2d(
+            zoom_points.frac_recent_4500, zoom_points.max_sv_af, bins=(edges, yedges))[0].T)
+        mesh = ax.pcolormesh(edges, yedges, np.ma.masked_equal(values, 0), norm=norm,
+                             cmap="viridis", rasterized=False)
+        ax.set(xlim=(0, xmax), ylim=(0, 1), title=label)
+        if points.empty:
+            ax.text(.5, .5, "No windows with both values", ha="center", transform=ax.transAxes,
+                    fontsize=12)
+    axes[0].set_ylabel("Highest overlapping SV allele frequency")
+    fig.supxlabel("Fraction of pairs with TMRCA < 4,500 years")
+    fig.suptitle(f"{pop}   |   SV frequency and recent coalescence")
+    bar = fig.colorbar(mesh, ax=axes, location="top", shrink=.56, aspect=45, pad=.09)
+    bar.set_label("10-kb windows per bin")
+    bar.solids.set_rasterized(False)
+    save(fig, dest, "sv_af_vs_tmrca_4500")
+
+
+def write_sv_plots(pops, args, digest, shards):
+    variants = pd.concat([read_sv_table(path, pops) for path, _ in shards], ignore_index=True)
+    mpl.rcParams.update({"font.size": 15, "pdf.fonttype": 42, "ps.fonttype": 42})
+    for pop in pops:
+        dest = args.output / pop
+        tmrca = dest / "tmrca_4500.tsv.gz"
+        inputs = {"schema": 1, "sv_panel": str(args.sv_panel.expanduser().resolve()),
+                  "sv_shards": {str(p): h for p, h in shards}, "population": pop,
+                  "tmrca_table": str(tmrca.resolve()), "tmrca_sha256": digest(tmrca),
+                  "af_column": "af_" + pop.lower(), "flank_bp": FLANK, "zoom_xmax": ZOOM,
+                  "x_bin_width": .0025, "y_bin_width": .02}
+        manifest = dest / "sv_plot_manifest.json"
+        names = ["tmrca_4500_by_sv_af.tsv.gz", *[f"{stem}.{ext}"
+                 for stem in ("tmrca_4500_by_sv_af", "sv_af_vs_tmrca_4500") for ext in ("png", "pdf")]]
+        try:
+            saved = json.loads(manifest.read_text())
+        except (FileNotFoundError, ValueError):
+            saved = {}
+        if saved.get("inputs") == inputs and all((dest/n).is_file() and
+                digest(dest/n) == saved.get("outputs", {}).get(n) for n in names):
+            logging.info("%s: verified cached SV annotation and figures", pop)
+            continue
+        logging.info("%s: annotating TMRCA windows: %s", pop, inputs)
+        table = pd.read_csv(tmrca, sep="\t")
+        with ThreadPoolExecutor(max_workers=args.threads) as pool:
+            work = [pool.submit(annotate_chromosome, grid, variants.loc[variants.chrom == chrom],
+                                inputs["af_column"]) for chrom, grid in table.groupby("chromosome")]
+            joined = pd.concat([job.result() for job in work], ignore_index=True)
+        with tempfile.TemporaryDirectory(dir=dest) as directory:
+            tmp = Path(directory)
+            joined.to_csv(tmp / names[0], sep="\t", index=False, na_rep="NA")
+            manhattan(joined, pop, tmp)
+            heatmap(joined, pop, tmp)
+            status = joined.sv_status.value_counts().to_dict()
+            (tmp / manifest.name).write_text(json.dumps({
+                "inputs": inputs, "outputs": {n: digest(tmp/n) for n in names},
+                "window_counts": status, "threads": args.threads,
+                "heatmap_windows": int(joined[["max_sv_af", "frac_recent_4500"]].notna().all(axis=1).sum())
+            }, indent=2))
+            for n in [*names, manifest.name]:
+                (tmp / n).replace(dest / n)
+        logging.info("%s: wrote SV plots to %s; windows=%s", pop, dest, status)
