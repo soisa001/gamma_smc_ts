@@ -56,10 +56,27 @@ class CohortSitesTest(unittest.TestCase):
             path = args.out / ".lock"
             with path.open("a") as owner, path.open("a") as replacement:
                 fcntl.flock(owner, fcntl.LOCK_EX)
-                with patch.object(sites.signal, "pidfd_send_signal") as send:
+                with patch.object(sites, "interrupt_coordinator") as send:
                     with self.assertRaisesRegex(RuntimeError, "another program"):
                         sites.acquire_run_lock(replacement, args)
                     send.assert_not_called()
+
+    def test_interrupt_without_python_pidfd_bindings(self):
+        program = ("import signal, sys; signal.signal(signal.SIGINT, lambda *_: sys.exit(23)); "
+                   "print('ready', flush=True); signal.pause()")
+        with subprocess.Popen([sys.executable, "-c", program], stdout=subprocess.PIPE) as child:
+            try:
+                self.assertEqual(child.stdout.readline(), b"ready\n")
+                fd = os.open(f"/proc/{child.pid}", os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    with patch.object(sites.signal, "pidfd_send_signal", None, create=True):
+                        sites.interrupt_coordinator(fd)
+                    self.assertEqual(child.wait(timeout=5), 23)
+                finally:
+                    os.close(fd)
+            finally:
+                if child.poll() is None:
+                    child.kill()
 
     @unittest.skipUnless(shutil.which("cc"), "optional fast reader requires a C compiler")
     def test_fast_text_reader_matches_htslib(self):

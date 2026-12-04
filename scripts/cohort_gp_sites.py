@@ -471,6 +471,30 @@ def lock_owner(lock):
     return None
 
 
+def interrupt_coordinator(fd):
+    # Linux pidfd_send_signal also accepts an open /proc/PID directory. Keep
+    # targeting this descriptor even on Python builds without pidfd bindings.
+    send = getattr(signal, "pidfd_send_signal", None)
+    if send is not None:
+        send(fd, signal.SIGINT)
+        return
+    libc = ctypes.CDLL(None, use_errno=True)
+    send = getattr(libc, "pidfd_send_signal", None)
+    if send is not None:
+        send.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint]
+        result = send(fd, signal.SIGINT, None, 0)
+    elif os.uname().machine in ("x86_64", "aarch64") and ctypes.sizeof(ctypes.c_void_p) == 8:
+        # SYS_pidfd_send_signal on the 64-bit Linux x86 and Arm ABIs, for
+        # Workbench images with a libc that predates the named wrapper.
+        libc.syscall.restype = ctypes.c_long
+        result = libc.syscall(ctypes.c_long(424), fd, int(signal.SIGINT), ctypes.c_void_p(), 0)
+    else:
+        raise RuntimeError("No process-descriptor signal binding for this platform")
+    if result < 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+
+
 def acquire_run_lock(lock, args):
     if not args.handoff:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -497,13 +521,13 @@ def acquire_run_lock(lock, args):
                 raise RuntimeError("Cannot identify the output lock owner in this Linux PID namespace") from exc
             return True
         try:
-            fd = os.pidfd_open(pid)
-        except ProcessLookupError:
+            fd = os.open(f"/proc/{pid}", os.O_RDONLY | os.O_DIRECTORY)
+        except (FileNotFoundError, ProcessLookupError):
             fcntl.flock(lock, fcntl.LOCK_EX)
             return True
         try:
             if lock_owner(lock) == pid:
-                proc = Path(f"/proc/{pid}")
+                proc = Path(f"/proc/self/fd/{fd}")
                 argv = os.fsdecode((proc / "cmdline").read_bytes()).rstrip("\0").split("\0")
                 if (len(argv) < 2 or (proc / "cwd" / argv[1]).resolve() != Path(__file__).resolve()
                         or "_summarize" in argv):
@@ -522,7 +546,7 @@ def acquire_run_lock(lock, args):
                     ignored = re.search(r"^SigIgn:\s*([\da-fA-F]+)", (proc / "status").read_text(), re.M)
                     if ignored and int(ignored[1], 16) & (1 << (signal.SIGINT-1)):
                         raise RuntimeError("The active coordinator ignores SIGINT; use its original notebook to stop it")
-                    signal.pidfd_send_signal(fd, signal.SIGINT)
+                    interrupt_coordinator(fd)
                     handoff.seek(0)
                     handoff.truncate()
                     handoff.write(owner_key)
