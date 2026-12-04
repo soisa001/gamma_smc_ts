@@ -31,10 +31,10 @@ def digest(path):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
-def sync(source, dest, pattern, billing):
+def sync(source, dest, pattern, project_args):
     dest.mkdir(parents=True, exist_ok=True)
     command = ["gcloud", "storage", "rsync", source, str(dest), "--checksums-only",
-               "--exclude", f"^(?!(?:{pattern})$).*", "--billing-project", billing]
+               "--exclude", f"^(?!(?:{pattern})$).*", *project_args]
     logging.info("Staging %s", command)
     subprocess.run(command, check=True)
 
@@ -136,7 +136,7 @@ def population(pop, args):
     with tempfile.TemporaryDirectory(dir=dest) as temporary:
         tmp = Path(temporary)
         if cloud:
-            sync(source, tmp, r"chr[0-9]+\.complete\.json", args.billing_project)
+            sync(source, tmp, r"chr[0-9]+\.complete\.json", args.project_args)
         markers = tmp if cloud else stage
         records = {}
         large = []
@@ -167,7 +167,7 @@ def population(pop, args):
         if large:
             pattern += rf"|chr(?:{'|'.join(large)})\.recent\.bits(?:\.meta)?"
         if cloud:
-            sync(source, stage, pattern, args.billing_project)
+            sync(source, stage, pattern, args.project_args)
         with ThreadPoolExecutor(max_workers=args.threads) as pool:
             pieces = list(pool.map(lambda c: chromosome_table(stage, records[c], c), CHROMS))
         table = pd.concat(pieces, ignore_index=True)
@@ -190,13 +190,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", required=True)
     parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--billing-project", default=os.environ.get("GOOGLE_PROJECT"))
+    parser.add_argument("--billing-project", help="Optional explicit gcloud billing project override")
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--populations", choices=POPS, nargs="+")
     args = parser.parse_args()
     cloud = args.source.startswith("gs://")
-    if (cloud and not args.billing_project) or args.threads < 1:
-        parser.error("Set GOOGLE_PROJECT or --billing-project and use at least one thread")
+    args.project_args = ["--billing-project", args.billing_project] if args.billing_project else []
+    if args.threads < 1:
+        parser.error("Use at least one thread")
     args.source = args.source.rstrip("/")
     args.output.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
@@ -205,7 +206,7 @@ def main():
     pops = args.populations
     if not pops and cloud:
         listing = subprocess.check_output(["gcloud", "storage", "ls", args.source + "/",
-                                           "--billing-project", args.billing_project], text=True)
+                                           *args.project_args], text=True)
         entries = set(listing.splitlines())
         pops = [p for p in POPS if f"{args.source}/{p}/" in entries]
     elif not pops:
