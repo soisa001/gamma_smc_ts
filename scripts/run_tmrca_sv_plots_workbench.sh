@@ -26,6 +26,7 @@ if [[ -z "$uv_bin" ]]; then
 fi
 printf 'Using %s (%s)\n' "$("$uv_bin" --version)" "$uv_bin"
 export MPLBACKEND=Agg OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
+export LD_LIBRARY_PATH="$repo/.native/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 exec "$uv_bin" run --frozen --python 3.11 --with pysam==0.24.1 \
     --with google-crc32c==1.8.0 --with isal==1.9.1 \
     python scripts/plot_workbench_tmrca_4500.py \

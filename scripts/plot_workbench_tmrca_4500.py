@@ -141,7 +141,8 @@ def population(pop, args):
         records = {}
         large = []
         for chrom in CHROMS:
-            record = json.loads((markers / f"chr{chrom}.complete.json").read_text())
+            suffix = "plot-input.json" if args.redecode_4500 else "complete.json"
+            record = json.loads((markers / f"chr{chrom}.{suffix}").read_text())
             if check_record(record, pop, chrom) > TARGET:
                 large.append(str(chrom))
             records[chrom] = record
@@ -194,6 +195,8 @@ def main():
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--populations", choices=POPS, nargs="+")
     parser.add_argument("--sv-panel", type=Path, help="Completed unified popped + lenient Truvari panel root")
+    parser.add_argument("--redecode-4500", action="store_true",
+                        help="Check saved decodes, then replay missing 4,500-year calls on this VM")
     args = parser.parse_args()
     cloud = args.source.startswith("gs://")
     args.project_args = ["--billing-project", args.billing_project] if args.billing_project else []
@@ -214,6 +217,15 @@ def main():
         pops = [p for p in POPS if (Path(args.source) / p / "chromosomes").is_dir()]
     if not pops:
         raise ValueError(f"No population directories found under {args.source}")
+    if args.redecode_4500:
+        if not cloud:
+            parser.error("--redecode-4500 expects the original gs:// run as --source")
+        import fcntl
+        from replay_tmrca_4500 import prepare_replay
+        # Hold the lock until the dependent plots have finished reading the new tables.
+        lock = (args.output / ".replay.lock").open("a")
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        args.source = prepare_replay(pops, args)
     logging.info("source=%s output=%s populations=%s chromosomes=1-22 threads=%d "
                  "pairs=%d step_bp=%d threshold_years=%d seed=%d", args.source,
                  args.output.resolve(), pops, args.threads, TARGET, STEP, YEARS, SEED)
