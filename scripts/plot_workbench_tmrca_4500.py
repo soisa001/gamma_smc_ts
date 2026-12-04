@@ -1,0 +1,223 @@
+"""Plot the 4,500-year hard-call fraction from saved Workbench decodes."""
+
+import argparse
+import hashlib
+import json
+import logging
+import os
+import subprocess
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+os.environ["MPLBACKEND"] = "Agg"
+import matplotlib as mpl
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+
+from gamma_smc_aou import bitmatrix
+
+TARGET = 10_000
+STEP = 10_000
+YEARS = 4_500
+SEED = 1729
+CHROMS = range(1, 23)
+POPS = ("AFR", "AMR", "EAS", "EUR", "MID", "SAS")
+
+
+def digest(path):
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def sync(source, dest, pattern, billing):
+    dest.mkdir(parents=True, exist_ok=True)
+    command = ["gcloud", "storage", "rsync", source, str(dest), "--checksums-only",
+               "--exclude", f"^(?!(?:{pattern})$).*", "--billing-project", billing]
+    logging.info("Staging %s", command)
+    subprocess.run(command, check=True)
+
+
+def check_record(record, pop, chrom):
+    contract = record["contract"]
+    decoder = contract["decoder"]
+    size = record["pairs_manifest"]["n_pairs"]
+    thresholds = decoder.get("threshold_years_all", [decoder["threshold_years"]])
+    if contract["population"] != pop or contract["chromosome"] != chrom:
+        raise ValueError(f"{pop} chr{chrom}: wrong completion record")
+    if YEARS not in thresholds or decoder["recent_call"] != "mean":
+        raise ValueError(f"{pop} chr{chrom}: saved thresholds={thresholds}, "
+                         f"call={decoder['recent_call']}. Decode with --threshold-years "
+                         "4500 --recent-call mean to obtain the requested calls.")
+    if (decoder["pair_selection"] != "random_haplotype_pairs"
+            or size != decoder["n_random_pairs"] or size < TARGET):
+        raise ValueError(f"{pop} chr{chrom}: need at least {TARGET} random haplotype "
+                         f"pairs, found {size} with mode {decoder['pair_selection']}")
+    if decoder["stride_bp"] <= 0 or STEP % decoder["stride_bp"]:
+        raise ValueError(f"{pop} chr{chrom}: saved stride cannot supply the 10-kb grid")
+    return size
+
+
+def chromosome_table(directory, record, chrom):
+    stem = directory / f"chr{chrom}"
+    path = stem.with_suffix(".gamma_smc.tsv")
+    if digest(path) != record["summary"]["sha256"]:
+        raise ValueError(f"{path}: checksum differs from completion record")
+    cols = ["position_0based", "position_1based", "n_pairs", "n_recent_4500", "frac_recent_4500"]
+    frame = pd.read_csv(path, sep="\t", usecols=cols)
+    pos = frame.position_0based.to_numpy()
+    stride = record["contract"]["decoder"]["stride_bp"]
+    size = record["pairs_manifest"]["n_pairs"]
+    valid = frame.n_pairs.to_numpy()
+    recent = frame.n_recent_4500.to_numpy()
+    if (len(pos) != record["summary"]["n_output_positions"] or not len(pos)
+            or not np.array_equal(pos, np.arange(len(pos)) * stride)
+            or not np.array_equal(pos + 1, frame.position_1based)
+            or not np.issubdtype(valid.dtype, np.integer)
+            or not np.issubdtype(recent.dtype, np.integer)
+            or np.any((recent < 0) | (recent > valid) | (valid > size))):
+        raise ValueError(f"{path}: invalid grid or pair counts")
+    frac = recent / np.where(valid > 0, valid, np.nan)
+    if not np.allclose(frac, frame.frac_recent_4500, equal_nan=True, rtol=1e-7, atol=1e-12):
+        raise ValueError(f"{path}: count/fraction mismatch")
+    if size > TARGET:
+        bits = stem.with_suffix(".recent.bits")
+        hashes = record["bitmatrix"]
+        if (digest(bits) != hashes["sha256"]
+                or digest(bitmatrix.meta_path(bits)) != hashes["metadata_sha256"]):
+            raise ValueError(f"{bits}: data or metadata checksum mismatch")
+        meta = bitmatrix.read_meta(bits)
+        if (meta["n_pairs"] != size or meta["recent_call"] != "mean"
+                or not np.array_equal(bitmatrix.output_positions(meta), pos)):
+            raise ValueError(f"{bits}: inconsistent with summary")
+        # A fixed draw of distinct manifest rows across all positions of this chromosome.
+        chosen = np.random.default_rng(SEED).choice(size, TARGET, replace=False)
+        counts = bitmatrix.position_counts(bits, meta, chosen)
+        recent = counts[meta["thresholds_years"].index(YEARS)]
+        # A zero bit can also mean invalid. Partial population denominators do
+        # not identify which selected pairs were valid at that position.
+        valid = np.where(valid == size, TARGET, np.where(valid == 0, 0, np.nan))
+        frac = recent / np.where(valid > 0, valid, np.nan)
+    table = pd.DataFrame(dict(chromosome=chrom, position_0based=pos, position_1based=pos+1,
+                              n_pairs_selected=TARGET, n_pairs_valid=pd.array(valid, dtype="Int64"),
+                              n_recent_4500=recent, frac_recent_4500=frac))
+    return table.loc[pos % STEP == 0]
+
+
+def plot(table, pop, dest):
+    mpl.rcParams.update({"font.size": 15, "pdf.fonttype": 42, "ps.fonttype": 42})
+    fig, ax = plt.subplots(figsize=(11, 6), layout="constrained")
+    offset, ticks, labels = 0, [], []
+    for chrom, group in table.groupby("chromosome", sort=True):
+        pos = group.position_0based.to_numpy()
+        ax.scatter((offset + pos) / 1e6, group.frac_recent_4500, s=1.4, linewidths=0,
+                   color=("#205681" if chrom % 2 else "#69a7a1"), rasterized=False)
+        ticks.append((offset + pos[-1] / 2) / 1e6)
+        labels.append(str(chrom))
+        offset += pos[-1] + STEP
+    ax.set_xticks(ticks, labels, rotation=90, fontsize=12)
+    ax.set(xlabel="Chromosome", ylabel="Fraction of valid pairs",
+           title=f"{pop}   |   Pairwise TMRCA < 4,500 years")
+    ax.set_xlim(-offset * .005 / 1e6, offset * 1.005 / 1e6)
+    ax.set_ylim(bottom=0, top=max(1 / TARGET, table.frac_recent_4500.max() * 1.05))
+    ax.spines[["right", "top"]].set_visible(False)
+    for ext in ("png", "pdf"):
+        fig.savefig(dest / f"tmrca_4500.{ext}", dpi=240)
+    plt.close(fig)
+
+
+def population(pop, args):
+    source = f"{args.source}/{pop}/chromosomes"
+    dest = args.output / pop
+    dest.mkdir(parents=True, exist_ok=True)
+    cloud = source.startswith("gs://")
+    stage = dest / "inputs" if cloud else Path(source)
+    with tempfile.TemporaryDirectory(dir=dest) as temporary:
+        tmp = Path(temporary)
+        if cloud:
+            sync(source, tmp, r"chr[0-9]+\.complete\.json", args.billing_project)
+        markers = tmp if cloud else stage
+        records = {}
+        large = []
+        for chrom in CHROMS:
+            record = json.loads((markers / f"chr{chrom}.complete.json").read_text())
+            if check_record(record, pop, chrom) > TARGET:
+                large.append(str(chrom))
+            records[chrom] = record
+        # Completion records bind the inputs, ordered pair and sample manifests,
+        # decoder settings, and file digests. Only relevant content drives reuse.
+        signature = {"schema": 1, "source": source, "seed": SEED, "pairs": TARGET,
+                     "step_bp": STEP, "threshold_years": YEARS,
+                     "chromosomes": {str(c): {k: r[k] for k in
+                         ("sample_selection", "pairs_manifest", "summary", "bitmatrix")}
+                         | {"decoder": r["contract"]["decoder"]} for c, r in records.items()}}
+        manifest = dest / "plot_manifest.json"
+        names = ("tmrca_4500.tsv.gz", "tmrca_4500.png", "tmrca_4500.pdf")
+        if manifest.is_file():
+            try:
+                old = json.loads(manifest.read_text())
+            except ValueError:
+                old = {}
+            if old.get("inputs") == signature and all((dest / n).is_file() and
+                    digest(dest / n) == old.get("outputs", {}).get(n) for n in names):
+                logging.info("%s: verified cached table and figures", pop)
+                return
+        pattern = r"chr[0-9]+\.gamma_smc\.tsv"
+        if large:
+            pattern += rf"|chr(?:{'|'.join(large)})\.recent\.bits(?:\.meta)?"
+        if cloud:
+            sync(source, stage, pattern, args.billing_project)
+        with ThreadPoolExecutor(max_workers=args.threads) as pool:
+            pieces = list(pool.map(lambda c: chromosome_table(stage, records[c], c), CHROMS))
+        table = pd.concat(pieces, ignore_index=True)
+        table.insert(0, "population", pop)
+        if not table.frac_recent_4500.notna().any():
+            raise ValueError(f"{pop}: no positions have a usable pair denominator")
+        table.to_csv(tmp / names[0], sep="\t", index=False, na_rep="NA")
+        plot(table, pop, tmp)
+        hashes = {n: digest(tmp / n) for n in names}
+        (tmp / manifest.name).write_text(json.dumps({"inputs": signature, "outputs": hashes,
+            "threads": args.threads, "output_dir": str(dest.resolve()),
+            "missing_fractions": int(table.frac_recent_4500.isna().sum())}, indent=2))
+        for name in (*names, manifest.name):
+            (tmp / name).replace(dest / name)
+        logging.info("%s: wrote %s (%d positions, %d missing)", pop, dest, len(table),
+                     table.frac_recent_4500.isna().sum())
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--source", required=True)
+    parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--billing-project", default=os.environ.get("GOOGLE_PROJECT"))
+    parser.add_argument("--threads", type=int, default=4)
+    parser.add_argument("--populations", choices=POPS, nargs="+")
+    args = parser.parse_args()
+    cloud = args.source.startswith("gs://")
+    if (cloud and not args.billing_project) or args.threads < 1:
+        parser.error("Set GOOGLE_PROJECT or --billing-project and use at least one thread")
+    args.source = args.source.rstrip("/")
+    args.output.mkdir(parents=True, exist_ok=True)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
+                        handlers=[logging.FileHandler(args.output / "run.log"), logging.StreamHandler()])
+    logging.getLogger("fontTools").setLevel(logging.WARNING)
+    pops = args.populations
+    if not pops and cloud:
+        listing = subprocess.check_output(["gcloud", "storage", "ls", args.source + "/",
+                                           "--billing-project", args.billing_project], text=True)
+        entries = set(listing.splitlines())
+        pops = [p for p in POPS if f"{args.source}/{p}/" in entries]
+    elif not pops:
+        pops = [p for p in POPS if (Path(args.source) / p / "chromosomes").is_dir()]
+    if not pops:
+        raise ValueError(f"No population directories found under {args.source}")
+    logging.info("source=%s output=%s populations=%s chromosomes=1-22 threads=%d "
+                 "pairs=%d step_bp=%d threshold_years=%d seed=%d", args.source,
+                 args.output.resolve(), pops, args.threads, TARGET, STEP, YEARS, SEED)
+    for pop in pops:
+        population(pop, args)
+
+
+if __name__ == "__main__":
+    main()
