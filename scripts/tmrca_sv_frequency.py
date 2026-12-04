@@ -118,11 +118,13 @@ def manhattan(table, pop, dest):
     save(fig, dest, "tmrca_4500_by_sv_af")
 
 
-def heatmap(table, pop, dest):
-    points = table[["frac_recent_4500", "max_sv_af"]].dropna()
+def heatmap(table, pop, dest, *, y="max_sv_af", ylabel="Highest overlapping SV allele frequency",
+            title="SV frequency and recent coalescence", unit="10-kb windows",
+            stem="sv_af_vs_tmrca_4500"):
+    points = table[["frac_recent_4500", y]].dropna()
     yedges = np.linspace(0, 1, 51)
     xedges = np.linspace(0, 1, 401)
-    counts = np.histogram2d(points.frac_recent_4500, points.max_sv_af,
+    counts = np.histogram2d(points.frac_recent_4500, points[y],
                             bins=(xedges, yedges))[0].T
     norm = mpl.colors.LogNorm(vmin=1, vmax=max(2, counts.max()))
     fig, axes = plt.subplots(1, 2, figsize=(11, 6), sharey=True, layout="constrained")
@@ -131,20 +133,20 @@ def heatmap(table, pop, dest):
         edges = xedges[xedges <= xmax]
         zoom_points = points.loc[points.frac_recent_4500 <= xmax]
         values = (counts if xmax == 1 else np.histogram2d(
-            zoom_points.frac_recent_4500, zoom_points.max_sv_af, bins=(edges, yedges))[0].T)
+            zoom_points.frac_recent_4500, zoom_points[y], bins=(edges, yedges))[0].T)
         mesh = ax.pcolormesh(edges, yedges, np.ma.masked_equal(values, 0), norm=norm,
                              cmap="viridis", rasterized=False)
         ax.set(xlim=(0, xmax), ylim=(0, 1), title=label)
         if points.empty:
-            ax.text(.5, .5, "No windows with both values", ha="center", transform=ax.transAxes,
+            ax.text(.5, .5, "No observations with both values", ha="center", transform=ax.transAxes,
                     fontsize=12)
-    axes[0].set_ylabel("Highest overlapping SV allele frequency")
+    axes[0].set_ylabel(ylabel)
     fig.supxlabel("Fraction of pairs with TMRCA < 4,500 years")
-    fig.suptitle(f"{pop}   |   SV frequency and recent coalescence")
+    fig.suptitle(f"{pop}   |   {title}")
     bar = fig.colorbar(mesh, ax=axes, location="top", shrink=.56, aspect=45, pad=.09)
-    bar.set_label("10-kb windows per bin")
+    bar.set_label(f"{unit} per bin")
     bar.solids.set_rasterized(False)
-    save(fig, dest, "sv_af_vs_tmrca_4500")
+    save(fig, dest, stem)
 
 
 def write_sv_plots(pops, args, digest, shards):

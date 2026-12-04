@@ -197,6 +197,7 @@ def main():
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--populations", choices=POPS, nargs="+")
     parser.add_argument("--sv-panel", type=Path, help="Completed unified popped + lenient Truvari panel root")
+    parser.add_argument("--pli-only", action="store_true", help="Add gene pLI using completed local SV/TMRCA tables")
     parser.add_argument("--redecode-4500", action="store_true",
                         help="Decode the merged --sv-panel at 4,500 years using population manifests from --source")
     args = parser.parse_args()
@@ -209,6 +210,10 @@ def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
                         handlers=[logging.FileHandler(args.output / "run.log"), logging.StreamHandler()])
     logging.getLogger("fontTools").setLevel(logging.WARNING)
+    if args.pli_only:
+        from tmrca_sv_pli import write_pli
+        write_pli(args.output, args.populations, args.threads, digest)
+        return
     pops = args.populations
     if not pops and cloud:
         listing = subprocess.check_output(["gcloud", "storage", "ls", args.source + "/",
@@ -219,17 +224,17 @@ def main():
         pops = [p for p in POPS if (Path(args.source) / p / "chromosomes").is_dir()]
     if not pops:
         raise ValueError(f"No population directories found under {args.source}")
+    args.chromosomes = list(CHROMS)
     if args.redecode_4500:
         if not cloud:
             parser.error("--redecode-4500 expects the original gs:// run as --source")
+        if not args.sv_panel:
+            parser.error("--redecode-4500 requires the merged VCF directory via --sv-panel")
         import fcntl
         from replay_tmrca_4500 import prepare_replay
-    args.chromosomes = list(CHROMS)
         # Hold the lock until the dependent plots have finished reading the new tables.
         lock = (args.output / ".replay.lock").open("a")
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if not args.sv_panel:
-            parser.error("--redecode-4500 requires the merged VCF directory via --sv-panel")
         args.source, args.chromosomes = prepare_replay(pops, args)
     logging.info("source=%s output=%s populations=%s chromosomes=%s threads=%d "
                  "pairs=%d step_bp=%d threshold_years=%d seed=%d", args.source,
@@ -240,6 +245,8 @@ def main():
         from tmrca_sv_frequency import write_sv_plots
         from tmrca_truvari_panel import panel_shards
         write_sv_plots(pops, args, digest, panel_shards(pops, args, sync))
+        from tmrca_sv_pli import write_pli
+        write_pli(args.output, pops, args.threads, digest)
 
 
 if __name__ == "__main__":
