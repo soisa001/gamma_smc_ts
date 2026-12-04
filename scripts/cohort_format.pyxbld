@@ -1,0 +1,7 @@
+from setuptools import Extension
+import pysam
+
+
+def make_ext(modname, pyxfilename):
+    htslib = next(path for path in pysam.get_libraries() if "/libchtslib." in path)
+    return Extension(modname, [pyxfilename], include_dirs=pysam.get_include(), extra_objects=[htslib])
