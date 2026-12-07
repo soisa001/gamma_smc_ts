@@ -10,6 +10,33 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import plot_workbench_tmrca_4500 as plotter
 
 
+def test_cached_replot_caps_view_and_preserves_peaks(tmp_path, monkeypatch):
+    from matplotlib.figure import Figure
+
+    dest = tmp_path / "partial_plots" / "EUR"
+    dest.mkdir(parents=True)
+    table = pd.DataFrame(dict(chromosome=[1, 22], position_0based=[0, 0],
+                              frac_recent_4500=[.02, .26], max_sv_af=[0, .9]))
+    hashes = {}
+    for stem, receipt in [("tmrca_4500", "plot_manifest.json"), ("tmrca_4500_by_sv_af", "sv_plot_manifest.json")]:
+        path = dest / f"{stem}.tsv.gz"
+        table.to_csv(path, sep="\t", index=False)
+        hashes[path.name] = plotter.digest(path)
+        (dest / receipt).write_text(json.dumps({"outputs": {path.name: hashes[path.name]},
+            "inputs": {"tmrca_sha256": hashes["tmrca_4500.tsv.gz"]}}))
+
+    def check_figure(fig, path, **kwargs):
+        ax = fig.axes[0]
+        assert ax.get_ylim() == (0, .05)
+        assert ax.collections[-1].get_offsets()[0, 1] == .26
+        Path(path).write_bytes(b"verified")
+
+    monkeypatch.setattr(Figure, "savefig", check_figure)
+    assert plotter.replot_cached_population((dest, "EUR")) == 2
+    assert len(list(dest.glob("*_ymax5pct.*"))) == 4
+    assert all(plotter.digest(dest / name) == sha for name, sha in hashes.items())
+
+
 def test_plot_completed_uses_population_specific_receipts(tmp_path, monkeypatch):
     import tmrca_truvari_panel as panel
 

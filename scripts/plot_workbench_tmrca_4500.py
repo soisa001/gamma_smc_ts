@@ -9,7 +9,7 @@ import shutil
 import subprocess
 import tempfile
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from pathlib import Path
 
 os.environ["MPLBACKEND"] = "Agg"
@@ -107,7 +107,7 @@ def chromosome_table(directory, record, chrom):
     return table.loc[pos % STEP == 0]
 
 
-def plot(table, pop, dest):
+def plot(table, pop, dest, *, ymax=None):
     mpl.rcParams.update({"font.size": 15, "pdf.fonttype": 42, "ps.fonttype": 42})
     fig, ax = plt.subplots(figsize=(11, 6), layout="constrained")
     offset, ticks, labels = 0, [], []
@@ -122,11 +122,62 @@ def plot(table, pop, dest):
     ax.set(xlabel="Chromosome", ylabel="Fraction of valid pairs",
            title=f"{pop}   |   Pairwise TMRCA < 4,500 years")
     ax.set_xlim(-offset * .005 / 1e6, offset * 1.005 / 1e6)
-    ax.set_ylim(bottom=0, top=max(1 / TARGET, table.frac_recent_4500.max() * 1.05))
+    ax.set_ylim(0, ymax if ymax is not None else max(1 / TARGET, table.frac_recent_4500.max() * 1.05))
+    if ymax is not None:
+        ax.yaxis.set_major_formatter(mpl.ticker.PercentFormatter(1, decimals=0))
     ax.spines[["right", "top"]].set_visible(False)
     for ext in ("png", "pdf"):
         fig.savefig(dest / f"tmrca_4500.{ext}", dpi=240)
     plt.close(fig)
+
+
+def replot_cached_population(task):
+    dest, pop = task
+    from tmrca_sv_frequency import manhattan
+
+    mpl.rcParams.update({"font.size": 15, "pdf.fonttype": 42, "ps.fonttype": 42})
+    count = 0
+    tmrca_sha = None
+    for stem, receipt, render in (("tmrca_4500", "plot_manifest.json", plot),
+                                  ("tmrca_4500_by_sv_af", "sv_plot_manifest.json", manhattan)):
+        path = dest / f"{stem}.tsv.gz"
+        if not path.is_file() or not (dest / receipt).is_file():
+            continue
+        saved = json.loads((dest / receipt).read_text())
+        expected = saved["outputs"][path.name]
+        if render is plot:
+            tmrca_sha = expected
+        elif tmrca_sha and saved["inputs"]["tmrca_sha256"] != tmrca_sha:
+            logging.warning("Skipping older SV annotation for %s in %s", pop, dest)
+            continue
+        columns = ["chromosome", "position_0based", "frac_recent_4500"]
+        if render is manhattan:
+            columns.append("max_sv_af")
+        with path.open("rb") as handle:
+            if hashlib.file_digest(handle, "sha256").hexdigest() != expected:
+                raise ValueError(f"{path}: checksum differs from {receipt}")
+            handle.seek(0)
+            table = pd.read_csv(handle, sep="\t", compression="gzip", usecols=columns)
+        with tempfile.TemporaryDirectory(dir=dest) as directory:
+            tmp = Path(directory)
+            render(table, pop, tmp, ymax=.05)
+            for ext in ("png", "pdf"):
+                (tmp / f"{stem}.{ext}").replace(dest / f"{stem}_ymax5pct.{ext}")
+        logging.info("%s: rendered %s_ymax5pct from %s (%d chromosomes; %d windows above 5%%)",
+                     pop, stem, path, table.chromosome.nunique(), table.frac_recent_4500.gt(.05).sum())
+        count += 1
+    return count
+
+
+def replot_cached(args):
+    # A snapshot may be available before the full autosomal run finishes.
+    tasks = [(root / pop, pop) for root in (args.output, args.output / "partial_plots")
+             for pop in args.populations or POPS if (root / pop).is_dir()]
+    with ProcessPoolExecutor(max_workers=args.threads) as pool:
+        count = sum(pool.map(replot_cached_population, tasks))
+    if not count:
+        raise FileNotFoundError(f"No completed population plot tables found under {args.output} or partial_plots")
+    logging.info("Saved %d capped PNG/PDF pairs alongside their cached tables", count)
 
 
 def population(pop, args):
@@ -284,6 +335,8 @@ def main():
     parser.add_argument("--populations", choices=POPS, nargs="+")
     parser.add_argument("--sv-panel", type=Path, help="Completed unified popped + lenient Truvari panel root")
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--replot-5pct", action="store_true",
+                      help="Draw 0–5%% Manhattan views from cached final and partial plot tables")
     mode.add_argument("--pli-only", action="store_true", help="Add gene pLI using completed local SV/TMRCA tables")
     mode.add_argument("--plot-completed", action="store_true",
                       help="Plot completed local replays by population under OUTPUT/partial_plots")
@@ -302,6 +355,9 @@ def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
                         handlers=[logging.FileHandler(args.output / "run.log"), logging.StreamHandler()])
     logging.getLogger("fontTools").setLevel(logging.WARNING)
+    if args.replot_5pct:
+        replot_cached(args)
+        return
     if args.plot_completed:
         plot_completed(args, replay_root)
         return

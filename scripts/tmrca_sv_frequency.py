@@ -88,7 +88,7 @@ def save(fig, dest, stem):
     plt.close(fig)
 
 
-def manhattan(table, pop, dest):
+def manhattan(table, pop, dest, *, ymax=None):
     fig, ax = plt.subplots(figsize=(11, 6), layout="constrained")
     offset, ticks = 0, []
     for chrom, group in table.groupby("chromosome", sort=True):
@@ -107,7 +107,9 @@ def manhattan(table, pop, dest):
     ax.set_xticks(ticks, table.chromosome.unique(), rotation=90, fontsize=12)
     ax.set(xlim=(0, offset), xlabel="Chromosome", ylabel="Fraction of valid pairs")
     fig.suptitle(f"{pop}   |   Pairwise TMRCA < 4,500 years")
-    ax.set_ylim(0, max(.0001, 1.05 * table.frac_recent_4500.max()))
+    ax.set_ylim(0, ymax if ymax is not None else max(.0001, 1.05 * table.frac_recent_4500.max()))
+    if ymax is not None:
+        ax.yaxis.set_major_formatter(mpl.ticker.PercentFormatter(1, decimals=0))
     bar = fig.colorbar(mpl.cm.ScalarMappable(norm=AF_SCALE, cmap=AF_COLORS), ax=ax,
                        location="top", shrink=.72, aspect=55, pad=.11)
     bar.set_label("Highest overlapping SV allele frequency")
