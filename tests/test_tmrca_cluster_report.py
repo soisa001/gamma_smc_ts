@@ -28,7 +28,7 @@ def test_cached_eur_clusters_strict_centered_and_disjoint(tmp_path, monkeypatch)
     bed.write_text("chr2\t1\t2\tA\nchr2\t5000\t6000\tB\nchr2\t25000\t35000\tTOUCH\n")
     monkeypatch.setattr(report,"TRACKS",[bed])
     monkeypatch.setattr(sys,"argv",["plot","--output",str(tmp_path),"--source","unused","--merged-panel",
-                                    "--populations","EUR","--cluster-cutoff","0.012"])
+                                    "--populations","EUR","--cluster-cutoff","0.012","--annotate-peaks"])
     runner.main()
     target = dest/"tmrca_clusters_gt1p2pct.tsv"
     result = pd.read_csv(target, sep="\t", keep_default_na=False)
@@ -39,7 +39,11 @@ def test_cached_eur_clusters_strict_centered_and_disjoint(tmp_path, monkeypatch)
     assert (first.overlapping_genes, first.peak_window_genes) == ("A|B","B")
     assert result.loc[result.chromosome == 13,"end_1based_inclusive"].item() == 114364328
     assert result.iloc[0].overlapping_genes == ""
-    assert json.loads(target.with_suffix(".json").read_text())["chromosomes"] == [2,13]
+    receipt = json.loads(target.with_suffix(".json").read_text())
+    assert receipt["chromosomes"] == [2,13]
+    for ext in (".png", ".pdf"):
+        figure = dest / (target.stem + "_ymax5pct_annotated" + ext)
+        assert receipt["figures"][figure.name] == runner.digest(figure)
     path.write_bytes(b"damaged")
     with pytest.raises(ValueError,match="checksum mismatch"):
         runner.main()

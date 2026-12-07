@@ -97,12 +97,22 @@ def report_clusters(args):
         with tempfile.TemporaryDirectory(dir=dest) as directory:
             tmp = Path(directory)
             result.to_csv(tmp/target.name, sep="\t", index=False, na_rep="NA")
+            figures = {}
+            if getattr(args, "annotate_peaks", False):
+                from tmrca_peak_annotations import plot_clusters
+                stem = tmp / f"{target.stem}_ymax5pct_annotated"
+                plot_clusters(grid, result, pop, cutoff, stem)
+                figures = {stem.with_suffix(ext).name: digest(stem.with_suffix(ext)) for ext in (".png", ".pdf")}
             (tmp/receipt.name).write_text(json.dumps(dict(
                 source=str(path), tmrca_sha256=expected, genes=str(TRACKS[0]), genes_sha256=digest(TRACKS[0]),
                 population=pop, chromosomes=chroms, source_panel=panel_key, tmrca_years=YEARS,
                 strict_cutoff=cutoff, step_bp=STEP, flank_bp=FLANK, allowed_missing_strides=0,
                 peak_tie_break="leftmost", threads=args.threads, n_clusters=len(result),
-                n_valid_strides=int(grid.frac_recent_4500.notna().sum()), output_sha256=digest(tmp/target.name)), indent=2))
+                n_valid_strides=int(grid.frac_recent_4500.notna().sum()), output_sha256=digest(tmp/target.name),
+                figures=figures), indent=2))
+            for name in figures:
+                (tmp/name).replace(dest/name)
+                print(dest/name)
             (tmp/target.name).replace(target)
             (tmp/receipt.name).replace(receipt)
         print(f"{pop}: {len(result)} clusters above {cutoff:.2%}; chromosomes {','.join(map(str, chroms))}")

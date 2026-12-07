@@ -351,6 +351,8 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--cluster-cutoff", type=float, metavar="FRACTION",
                       help="Report consecutive above-threshold strides and overlapping genes from cached TMRCA")
+    parser.add_argument("--annotate-peaks", action="store_true",
+                        help="Label cluster summits on the 5%% Manhattan plot and include the ranked gene key")
     mode.add_argument("--replot-sv", action="store_true",
                       help="Update full and mask-filtered SV plots from cached final and partial population tables")
     parser.add_argument("--mask-filtered", action="store_true", help="Also generate mask-filtered SV plots")
@@ -364,6 +366,8 @@ def main():
     parser.add_argument("--redecode-4500", action="store_true",
                         help="Decode the selected --sv-panel at 4,500 years using population manifests from --source")
     args = parser.parse_args()
+    if args.annotate_peaks and args.cluster_cutoff is None:
+        parser.error("--annotate-peaks requires --cluster-cutoff")
     if args.popped_panel and not args.sv_panel:
         parser.error("--popped-panel requires --sv-panel with the local BCF cache directory")
     if args.popped_panel and args.cluster_cutoff is None and not (args.redecode_4500 or args.plot_completed or args.replot_sv or args.pli_only or args.replot_5pct):
