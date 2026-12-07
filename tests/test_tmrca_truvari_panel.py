@@ -51,6 +51,8 @@ def test_full_merged_panel_includes_long_events_and_partial_calls(tmp_path):
     np.testing.assert_allclose(result.af_eur, [1/3, 1])
     np.testing.assert_allclose(result.af_afr, [1, np.nan])
     assert frequency_shard(task) == (output, checksum)
+    # Requesting EUR alone reuses the verified shard containing both populations.
+    assert frequency_shard((tmp_path, cache, 1, {"EUR": groups["EUR"]})) == (output, checksum)
     groups["EUR"][0].write_text("S3\n")
     with pytest.raises(ValueError, match="sample list checksum"):
         frequency_shard(task)

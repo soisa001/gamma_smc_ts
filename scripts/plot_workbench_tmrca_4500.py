@@ -327,7 +327,8 @@ def plot_completed(args, root):
                 args.chromosomes = chroms
                 write_sv_plots(group, args, digest, [shards[c] for c in chroms])
             write_pli(args.output, list(coverage), args.threads, digest)
-        manifest = args.output / "coverage.tsv"
+        manifest = args.output / ("coverage_" + "_".join(pops) + ".tsv"
+                                  if getattr(args, "merged_panel", False) and args.populations else "coverage.tsv")
         tmp = manifest.with_suffix(".tmp")
         tmp.write_text("population\tn_chromosomes\tchromosomes\n" + "".join(
             f"{p}\t{len(coverage[p])}\t{','.join(map(str, coverage[p]))}\n" for p in pops))
@@ -342,7 +343,10 @@ def main():
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--populations", choices=POPS, nargs="+")
     parser.add_argument("--sv-panel", type=Path, help="Panel directory (original BCF cache with --popped-panel)")
-    parser.add_argument("--popped-panel", action="store_true",
+    panels = parser.add_mutually_exclusive_group()
+    panels.add_argument("--merged-panel", action="store_true",
+                        help="Generate merged-panel candidate tables from the cached analysis")
+    panels.add_argument("--popped-panel", action="store_true",
                         help="Use original popped BCFs, with --sv-panel pointing to a local BCF cache")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--replot-sv", action="store_true",

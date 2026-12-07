@@ -118,7 +118,7 @@ def save_manhattan(fig, ax, fractions, dest, stem, ymax):
     plt.close(fig)
 
 
-def manhattan(table, pop, dest, *, ymax=None):
+def manhattan(table, pop, dest, *, ymax=None, missing_label="No measured SV frequency"):
     fig, ax = plt.subplots(figsize=(11, 6), layout="constrained")
     offset, ticks = 0, []
     for chrom, group in table.groupby("chromosome", sort=True):
@@ -141,7 +141,7 @@ def manhattan(table, pop, dest, *, ymax=None):
                        location="top", shrink=.72, aspect=55, pad=.11)
     bar.set_label("Highest overlapping SV allele frequency")
     bar.solids.set_rasterized(False)
-    ax.plot([], [], "o", color=UNMEASURED, label="No measured SV frequency")
+    ax.plot([], [], "o", color=UNMEASURED, label=missing_label)
     ax.spines[["top", "right"]].set_visible(False)
     save_manhattan(fig, ax, table.frac_recent_4500, dest, "tmrca_4500_by_sv_af", ymax)
 

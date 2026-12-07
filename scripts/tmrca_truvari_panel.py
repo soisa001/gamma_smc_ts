@@ -45,7 +45,11 @@ def frequency_shard(task):
         saved = json.loads(receipt.read_text())
     except (FileNotFoundError, ValueError):
         saved = {}
-    if saved.get("inputs") == signature and target.is_file() and sha(target) == saved["output_sha256"]:
+    cached = dict(saved.get("inputs", {}))
+    samples = cached.get("population_samples", {})
+    if all(samples.get(pop) == h for pop, h in signature["population_samples"].items()):
+        cached["population_samples"] = signature["population_samples"]
+    if cached == signature and target.is_file() and sha(target) == saved["output_sha256"]:
         logging.info("%s: verified cached unified-panel AF", name)
         return target, saved["output_sha256"]
     sample_names = sample_header(vcf)

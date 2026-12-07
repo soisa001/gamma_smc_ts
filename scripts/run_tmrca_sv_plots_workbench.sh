@@ -27,9 +27,30 @@ fi
 printf 'Using %s (%s)\n' "$("$uv_bin" --version)" "$uv_bin"
 export MPLBACKEND=Agg OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
 export LD_LIBRARY_PATH="$repo/.native/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+if [[ ${1:-} == --merged ]]; then
+    shift
+    output="$HOME/gamma_smc_plots/tmrca_lt4500_10kb_10k_pairs_truvari"
+    panel=(--merged-panel --populations EUR --sv-panel "${UNIFIED_ROOT:-$HOME/unified_popped_lenient_p70}")
+    use_cache=true
+    for arg in "$@"; do
+        case "$arg" in
+            --plot-completed|--replot-sv|--replot-5pct|--pli-only|--redecode-4500) use_cache=false ;;
+        esac
+    done
+    if [[ "$use_cache" == true ]]; then
+        if [[ -f "$output/EUR/sv_plot_manifest.json" || -f "$output/partial_plots/EUR/sv_plot_manifest.json" ]]; then
+            set -- --replot-sv "$@"
+        else
+            set -- --plot-completed "$@"
+        fi
+    fi
+else
+    output="$HOME/gamma_smc_plots/tmrca_lt4500_10kb_10k_pairs_popped"
+    panel=(--popped-panel --sv-panel "${POPPED_ROOT:-$HOME/panel_popped_vcf}")
+fi
 exec "$uv_bin" run --frozen --python 3.11 --with pysam==0.24.1 \
     --with google-crc32c==1.8.0 --with isal==1.9.1 \
     python scripts/plot_workbench_tmrca_4500.py \
     --source gs://rw-migration-aou-rw-fa99430f/gamma_smc/results_10k \
-    --output "$HOME/gamma_smc_plots/tmrca_lt4500_10kb_10k_pairs_popped" \
-    --popped-panel --sv-panel "${POPPED_ROOT:-$HOME/panel_popped_vcf}" --redecode-4500 --mask-filtered --threads 4 "$@"
+    --output "$output" \
+    "${panel[@]}" --redecode-4500 --mask-filtered --threads 4 "$@"

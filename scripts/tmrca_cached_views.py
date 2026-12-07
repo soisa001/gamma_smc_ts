@@ -250,8 +250,9 @@ def comparison_plots(args, roots):
 
     reference_hash = digest(pli_plots.REFERENCE)
     found = False
+    completed_merged = set()
     for root in roots:
-        pops = [p for p in args.populations or POPS if (root / p / "sv_plot_manifest.json").is_file()]
+        pops = [p for p in args.populations or POPS if p not in completed_merged and (root / p / "sv_plot_manifest.json").is_file()]
         if not pops:
             continue
         found = True
@@ -264,6 +265,10 @@ def comparison_plots(args, roots):
                     recorded = json.loads((dest / "plot_manifest.json").read_text())["inputs"]
                     if "popped_inputs" not in recorded:
                         raise ValueError(f"{dest}: cached decodes do not use the original popped panel")
+                if getattr(args, "merged_panel", False):
+                    recorded = json.loads((dest / "plot_manifest.json").read_text())["inputs"]
+                    if "unified_inputs" not in recorded:
+                        raise ValueError(f"{dest}: expected a merged Truvari decode cache")
                 tmrca = refresh_views(dest, pop, "plot_manifest.json")
                 af = refresh_views(dest, pop, "sv_plot_manifest.json")
                 if af["inputs"]["tmrca_sha256"] != tmrca["outputs"]["tmrca_4500.tsv.gz"]:
@@ -278,6 +283,14 @@ def comparison_plots(args, roots):
             if need_pli:
                 pli_plots.write_pli(root, need_pli, args.threads, digest)
             jobs = {p: (af_runs[p], refresh_views(root / p, p, "sv_pli_manifest.json")) for p in pops}
-            filtered_plots(root, jobs, tracks(), index, args.threads)
+            if getattr(args, "merged_panel", False):
+                from tmrca_merged_views import merged_views
+                from tmrca_region_plots import regional_plots
+                for pop, (af, pli) in jobs.items():
+                    merged_views(root, pop, af, pli, tracks(), index, args)
+                    regional_plots(root/pop, pop)
+                    completed_merged.add(pop)
+            else:
+                filtered_plots(root, jobs, tracks(), index, args.threads)
     if not found:
         raise FileNotFoundError("No completed population SV plots found. Use --plot-completed to build a snapshot.")
