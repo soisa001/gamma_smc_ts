@@ -5,8 +5,10 @@ import hashlib
 import json
 import logging
 import os
+import shutil
 import subprocess
 import tempfile
+from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -189,6 +191,90 @@ def population(pop, args):
                      table.frac_recent_4500.isna().sum())
 
 
+def snapshot_chromosome(task):
+    pop, chrom, receipt, args = task
+    saved = json.loads(receipt.read_text())
+    settings = saved["inputs"]
+    expected = dict(mode="unified_truvari", cutoff_years=YEARS, step_bp=STEP,
+                    n_selected=TARGET, seed=SEED, source=args.source)
+    if any(settings.get(k) != v for k, v in expected.items()):
+        raise ValueError(f"{receipt}: replay settings differ from the requested run")
+    stem = f"chr{chrom}"
+    folder = args.output / "inputs" / pop / "chromosomes"
+    folder.mkdir(parents=True, exist_ok=True)
+    # The decoder replaces files individually and commits the receipt last.
+    # Pin the exact inputs so the ongoing run can safely replace its own copies.
+    with tempfile.TemporaryDirectory(dir=folder) as directory:
+        tmp = Path(directory)
+        for suffix in ("plot-input.json", "gamma_smc.tsv", "samples.txt"):
+            name = f"{stem}.{suffix}"
+            shutil.copyfile(receipt.parent / name, tmp / name)
+            if digest(tmp / name) != saved["outputs"][name]:
+                raise ValueError(f"{receipt.parent / name}: checksum differs from {receipt}")
+        record = json.loads((tmp / f"{stem}.plot-input.json").read_text())
+        if check_record(record, pop, chrom) != TARGET or record["contract"]["input"] != settings["input"]:
+            raise ValueError(f"{receipt}: inconsistent plot inputs")
+        if args.sv_panel:
+            panel = args.sv_panel.expanduser().resolve() / stem
+            vcf = f"{stem}.unified.vcf.gz"
+            merged_hash = json.loads((panel / "done.json").read_text())["artifacts"][vcf]
+            if merged_hash != settings["input"]["sha256"]:
+                raise ValueError(f"{receipt}: decode and SV frequencies use different merged panels")
+        for path in tmp.iterdir():
+            path.replace(folder / path.name)
+
+
+def plot_completed(args, root):
+    import fcntl
+
+    pops = args.populations or POPS
+    coverage = defaultdict(list)
+    by_populations = defaultdict(list)
+    tasks = []
+    for chrom in CHROMS:
+        ready = []
+        for pop in pops:
+            receipt = root / pop / "chromosomes" / f"chr{chrom}.replay.json"
+            if receipt.is_file():
+                tasks.append((pop, chrom, receipt, args))
+                coverage[pop].append(chrom)
+                ready.append(pop)
+        if ready:
+            by_populations[tuple(ready)].append(chrom)
+    if not tasks:
+        raise ValueError(f"No completed 4,500-year replay receipts under {root} for {', '.join(pops)}")
+    with (args.output / ".plot.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        logging.info("Partial plot inputs=%s panel=%s output=%s threads=%d coverage=%s",
+                     root, args.sv_panel, args.output, args.threads, dict(coverage))
+        with ThreadPoolExecutor(max_workers=args.threads) as pool:
+            list(pool.map(snapshot_chromosome, tasks))
+        args.source = str(args.output / "inputs")
+        args.redecode_4500 = True  # read the replay's plot-input.json schema
+        by_chromosomes = defaultdict(list)
+        for pop, chroms in coverage.items():
+            args.chromosomes = chroms
+            population(pop, args)
+            by_chromosomes[tuple(chroms)].append(pop)
+        if args.sv_panel:
+            from tmrca_sv_frequency import write_sv_plots
+            from tmrca_sv_pli import write_pli
+            from tmrca_truvari_panel import panel_shards
+            shards = {}
+            for group, chroms in by_populations.items():
+                args.chromosomes = chroms
+                shards.update(zip(chroms, panel_shards(group, args, sync), strict=True))
+            for chroms, group in by_chromosomes.items():
+                args.chromosomes = chroms
+                write_sv_plots(group, args, digest, [shards[c] for c in chroms])
+            write_pli(args.output, list(coverage), args.threads, digest)
+        manifest = args.output / "coverage.tsv"
+        tmp = manifest.with_suffix(".tmp")
+        tmp.write_text("population\tn_chromosomes\tchromosomes\n" + "".join(
+            f"{p}\t{len(coverage[p])}\t{','.join(map(str, coverage[p]))}\n" for p in pops))
+        tmp.replace(manifest)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", required=True)
@@ -197,7 +283,10 @@ def main():
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--populations", choices=POPS, nargs="+")
     parser.add_argument("--sv-panel", type=Path, help="Completed unified popped + lenient Truvari panel root")
-    parser.add_argument("--pli-only", action="store_true", help="Add gene pLI using completed local SV/TMRCA tables")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--pli-only", action="store_true", help="Add gene pLI using completed local SV/TMRCA tables")
+    mode.add_argument("--plot-completed", action="store_true",
+                      help="Plot completed local replays by population under OUTPUT/partial_plots")
     parser.add_argument("--redecode-4500", action="store_true",
                         help="Decode the merged --sv-panel at 4,500 years using population manifests from --source")
     args = parser.parse_args()
@@ -206,10 +295,16 @@ def main():
     if args.threads < 1:
         parser.error("Use at least one thread")
     args.source = args.source.rstrip("/")
+    replay_root = args.output / "unified_decode_4500"
+    if args.plot_completed:
+        args.output = args.output / "partial_plots"
     args.output.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
                         handlers=[logging.FileHandler(args.output / "run.log"), logging.StreamHandler()])
     logging.getLogger("fontTools").setLevel(logging.WARNING)
+    if args.plot_completed:
+        plot_completed(args, replay_root)
+        return
     if args.pli_only:
         from tmrca_sv_pli import write_pli
         write_pli(args.output, args.populations, args.threads, digest)
