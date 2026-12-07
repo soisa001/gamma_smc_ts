@@ -349,6 +349,8 @@ def main():
     panels.add_argument("--popped-panel", action="store_true",
                         help="Use original popped BCFs, with --sv-panel pointing to a local BCF cache")
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--cluster-cutoff", type=float, metavar="FRACTION",
+                      help="Report consecutive above-threshold strides and overlapping genes from cached TMRCA")
     mode.add_argument("--replot-sv", action="store_true",
                       help="Update full and mask-filtered SV plots from cached final and partial population tables")
     parser.add_argument("--mask-filtered", action="store_true", help="Also generate mask-filtered SV plots")
@@ -364,7 +366,7 @@ def main():
     args = parser.parse_args()
     if args.popped_panel and not args.sv_panel:
         parser.error("--popped-panel requires --sv-panel with the local BCF cache directory")
-    if args.popped_panel and not (args.redecode_4500 or args.plot_completed or args.replot_sv or args.pli_only or args.replot_5pct):
+    if args.popped_panel and args.cluster_cutoff is None and not (args.redecode_4500 or args.plot_completed or args.replot_sv or args.pli_only or args.replot_5pct):
         parser.error("Use --redecode-4500 to prepare popped decodes or select a cached plotting mode")
     cloud = args.source.startswith("gs://")
     args.project_args = ["--billing-project", args.billing_project] if args.billing_project else []
@@ -378,6 +380,10 @@ def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
                         handlers=[logging.FileHandler(args.output / "run.log"), logging.StreamHandler()])
     logging.getLogger("fontTools").setLevel(logging.WARNING)
+    if args.cluster_cutoff is not None:
+        from tmrca_cluster_report import report_clusters
+        report_clusters(args)
+        return
     if args.replot_sv:
         from tmrca_cached_views import comparison_plots
         comparison_plots(args, [args.output, args.output / "partial_plots"])

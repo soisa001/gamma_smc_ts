@@ -34,7 +34,7 @@ if [[ ${1:-} == --merged ]]; then
     use_cache=true
     for arg in "$@"; do
         case "$arg" in
-            --plot-completed|--replot-sv|--replot-5pct|--pli-only|--redecode-4500) use_cache=false ;;
+            --cluster-cutoff|--cluster-cutoff=*|--plot-completed|--replot-sv|--replot-5pct|--pli-only|--redecode-4500) use_cache=false ;;
         esac
     done
     if [[ "$use_cache" == true ]]; then
