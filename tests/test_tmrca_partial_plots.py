@@ -29,6 +29,9 @@ def test_cached_replot_caps_view_and_preserves_peaks(tmp_path, monkeypatch):
     def check_figure(fig, path, **kwargs):
         ax = fig.axes[0]
         assert ax.get_ylim() == (0, .05)
+        cutoff, = [line for line in ax.lines if line.get_linestyle() == "--"]
+        assert cutoff.get_color() == "#c62828"
+        np.testing.assert_allclose(cutoff.get_ydata(), [.2576, .2576])
         assert ax.collections[-1].get_offsets()[0, 1] == .26
         Path(path).write_bytes(b"verified")
 
@@ -130,7 +133,7 @@ def test_plot_completed_uses_population_specific_receipts(tmp_path, monkeypatch)
         assert frame.loc[frame.chromosome.eq(22), "sv_status"].eq("no_overlap").all()
         saved = json.loads((filtered / "manifest.json").read_text())
         assert (saved["genic_svs"], saved["retained_genic_svs"]) == (3, 1)
-        assert len(saved["outputs"]) == 7
+        assert len(saved["outputs"]) == 9
         assert all(plotter.digest(filtered / n) == h for n, h in saved["outputs"].items())
         patch.setattr(views, "mask_index", lambda *a: pytest.fail("mask cache miss"))
         patch.setattr(views, "read_sv_table", lambda *a: pytest.fail("allele cache miss"))

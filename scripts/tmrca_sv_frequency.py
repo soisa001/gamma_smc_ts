@@ -25,7 +25,15 @@ UNMEASURED = "#b7b7b7"
 
 def read_sv_table(path, populations):
     cols = ["chrom", "start", "end", "panel_key", *["af_" + p.lower() for p in populations]]
-    frame = pd.read_csv(path, sep="\t", usecols=cols, dtype={"panel_key": "string"})
+    optional = {"vcf_pos_1based", "vcf_id", "alt_index", "sv_type", "sv_length_bp", "sv_ac", "sv_an"}
+    wanted = set(cols) | optional
+    frame = pd.read_csv(path, sep="\t", usecols=lambda col: col in wanted,
+                        dtype={"panel_key": "string", "vcf_id": "string"})
+    if missing := set(cols) - set(frame):
+        raise ValueError(f"{path}: missing SV columns {sorted(missing)}")
+    if frame.empty:
+        return frame.astype({"chrom": int, "start": int, "end": int,
+                             **{c: float for c in cols[4:]}})
     chrom = frame.chrom.astype(str).str.removeprefix("chr")
     keep = chrom.isin([str(i) for i in range(1, 23)])
     frame = frame.loc[keep].copy()
@@ -90,6 +98,26 @@ def save(fig, dest, stem):
     plt.close(fig)
 
 
+def save_manhattan(fig, ax, fractions, dest, stem, ymax):
+    valid = np.asarray(fractions, dtype=float)
+    valid = valid[np.isfinite(valid)]
+    if valid.size:
+        cutoff = float(np.quantile(valid, .99, method="linear"))
+        ax.axhline(cutoff, color="#c62828", linestyle="--", linewidth=1.25,
+                   label=f"99th percentile ({100*cutoff:.3g}%)", zorder=4)
+        logging.info("%s/%s: empirical 99th percentile=%.10g across %d valid windows",
+                     dest, stem, cutoff, valid.size)
+    ax.legend(loc="lower center", bbox_to_anchor=(.5, 1), ncol=2, frameon=False, fontsize=12)
+    views = [(stem, ymax)] if ymax is not None else [(stem, 1), (stem + "_ymax5pct", ZOOM)]
+    for name, upper in views:
+        ax.set_ylim(0, upper)
+        if upper == ZOOM:
+            ax.yaxis.set_major_formatter(mpl.ticker.PercentFormatter(1, decimals=0))
+        for ext in ("png", "pdf"):
+            fig.savefig(dest / f"{name}.{ext}", dpi=240)
+    plt.close(fig)
+
+
 def manhattan(table, pop, dest, *, ymax=None):
     fig, ax = plt.subplots(figsize=(11, 6), layout="constrained")
     offset, ticks = 0, []
@@ -109,17 +137,13 @@ def manhattan(table, pop, dest, *, ymax=None):
     ax.set_xticks(ticks, table.chromosome.unique(), rotation=90, fontsize=12)
     ax.set(xlim=(0, offset), xlabel="Chromosome", ylabel="Fraction of valid pairs")
     fig.suptitle(f"{pop}   |   Pairwise TMRCA < 4,500 years")
-    ax.set_ylim(0, 1 if ymax is None else ymax)
-    if ymax is not None:
-        ax.yaxis.set_major_formatter(mpl.ticker.PercentFormatter(1, decimals=0))
     bar = fig.colorbar(mpl.cm.ScalarMappable(norm=AF_SCALE, cmap=AF_COLORS), ax=ax,
                        location="top", shrink=.72, aspect=55, pad=.11)
     bar.set_label("Highest overlapping SV allele frequency")
     bar.solids.set_rasterized(False)
     ax.plot([], [], "o", color=UNMEASURED, label="No measured SV frequency")
-    ax.legend(loc="lower center", bbox_to_anchor=(.5, 1.0), frameon=False, fontsize=12)
     ax.spines[["top", "right"]].set_visible(False)
-    save(fig, dest, "tmrca_4500_by_sv_af")
+    save_manhattan(fig, ax, table.frac_recent_4500, dest, "tmrca_4500_by_sv_af", ymax)
 
 
 def heatmap(table, pop, dest, *, x="max_sv_af", xlabel="Highest overlapping SV allele frequency",
@@ -160,9 +184,12 @@ def write_sv_plots(pops, args, digest, shards):
                   "sv_shards": {str(p): h for p, h in shards}, "population": pop,
                   "tmrca_table": str(tmrca.resolve()), "tmrca_sha256": digest(tmrca),
                   "af_column": "af_" + pop.lower(), "flank_bp": FLANK}
+        if getattr(args, "popped_panel", False):
+            from tmrca_popped_panel import AF_POLICY, SOURCE_TEMPLATE
+            inputs.update(panel_source=SOURCE_TEMPLATE, sv_allele_selection=AF_POLICY)
         manifest = dest / "sv_plot_manifest.json"
         names = ["tmrca_4500_by_sv_af.tsv.gz", *[f"{stem}.{ext}"
-                 for stem in ("tmrca_4500_by_sv_af", "sv_af_vs_tmrca_4500") for ext in ("png", "pdf")]]
+                 for stem in ("tmrca_4500_by_sv_af", "tmrca_4500_by_sv_af_ymax5pct", "sv_af_vs_tmrca_4500") for ext in ("png", "pdf")]]
         try:
             saved = json.loads(manifest.read_text())
         except (FileNotFoundError, ValueError):
@@ -170,11 +197,10 @@ def write_sv_plots(pops, args, digest, shards):
         old_inputs = dict(saved.get("inputs", {}))
         for key in ("zoom_xmax", "x_bin_width", "y_bin_width"):
             old_inputs.pop(key, None)
-        if old_inputs == inputs and all((dest/n).is_file() and
-                digest(dest/n) == saved.get("outputs", {}).get(n) for n in names):
-            if saved.get("plot_layout") != 2:
-                from tmrca_cached_views import refresh_views
-                refresh_views(dest, pop, manifest.name)
+        if (old_inputs == inputs and (dest / names[0]).is_file()
+                and digest(dest / names[0]) == saved.get("outputs", {}).get(names[0])):
+            from tmrca_cached_views import refresh_views
+            refresh_views(dest, pop, manifest.name)
             logging.info("%s: verified cached SV annotation and figures", pop)
             continue
         logging.info("%s: annotating TMRCA windows: %s", pop, inputs)
@@ -183,7 +209,7 @@ def write_sv_plots(pops, args, digest, shards):
         table = pd.read_csv(tmrca, sep="\t")
         with ThreadPoolExecutor(max_workers=args.threads) as pool:
             work = [pool.submit(annotate_chromosome, grid, variants.loc[variants.chrom == chrom],
-                                inputs["af_column"]) for chrom, grid in table.groupby("chromosome")]
+                                inputs["af_column"], chromosome_present=getattr(args, "popped_panel", False)) for chrom, grid in table.groupby("chromosome")]
             joined = pd.concat([job.result() for job in work], ignore_index=True)
         with tempfile.TemporaryDirectory(dir=dest) as directory:
             tmp = Path(directory)
@@ -192,7 +218,7 @@ def write_sv_plots(pops, args, digest, shards):
             heatmap(joined, pop, tmp)
             status = joined.sv_status.value_counts().to_dict()
             (tmp / manifest.name).write_text(json.dumps({
-                "plot_layout": 2, "inputs": inputs, "outputs": {n: digest(tmp/n) for n in names},
+                "plot_layout": 3, "inputs": inputs, "outputs": {n: digest(tmp/n) for n in names},
                 "window_counts": status, "threads": args.threads,
                 "heatmap_windows": int(joined[["max_sv_af", "frac_recent_4500"]].notna().all(axis=1).sum())
             }, indent=2))

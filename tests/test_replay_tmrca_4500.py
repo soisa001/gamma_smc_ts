@@ -32,7 +32,8 @@ def test_full_autosomal_replay_requires_chr22_receipt_and_vcf(tmp_path):
     assert replay.merged_chromosomes(tmp_path) == list(range(1, 23))
 
 
-def test_replay_uses_merged_vcf_and_remaps_population_pairs(tmp_path, monkeypatch):
+@pytest.mark.parametrize("popped", [False, True], ids=["merged", "original-popped"])
+def test_replay_uses_selected_panel_and_remaps_population_pairs(tmp_path, monkeypatch, popped):
     binary = Path(replay.__file__).resolve().parents[1] / "bin/gamma_smc"
     if sys.platform != "linux" or not binary.is_file():
         pytest.skip("Linux native decoder required")
@@ -98,13 +99,54 @@ def test_replay_uses_merged_vcf_and_remaps_population_pairs(tmp_path, monkeypatc
     monkeypatch.setattr(replay, "CHROMS", [22])
     args = SimpleNamespace(output=tmp_path, source="gs://original/results_10k", project_args=[],
                            threads=2, sv_panel=panel)
+    input_path = merged
+    if popped:
+        import tmrca_popped_panel as raw
+        args.popped_panel = True
+        uri = raw.SOURCE_TEMPLATE.format(chrom=22)
+        input_path = panel / uri.split("/")[-1]
+        with pysam.VariantFile(vcf) as reader, pysam.VariantFile(input_path, "wb", header=reader.header) as writer:
+            for rec in reader:
+                writer.write(rec)
+        crc = base64.b64encode(crc32c.value(input_path.read_bytes()).to_bytes(4, "big")).decode()
+        identity = {"uri": uri, "cloud_fingerprint": f"2 {input_path.stat().st_size} {crc}"}
+        monkeypatch.setattr(raw, "source_identity", lambda c, flags: identity)
     root, chroms = replay.prepare_replay(["AFR"], args)
     assert chroms == [22]
     result = Path(root)/"AFR/chromosomes"
     record = json.loads((result/"chr22.plot-input.json").read_text())
-    assert record["contract"]["input"]["path"] == str(merged)
+    if popped:
+        assert record["contract"]["input"] == identity
+        import pandas as pd
+        af = pd.read_csv(tmp_path / "popped_sv_af/AFR/chr22.sv_af.tsv.gz", sep="\t")
+        assert af.af_afr.tolist() == [.5]
+        from plot_workbench_tmrca_4500 import plot_completed
+        import tmrca_sv_pli as pli
+        from tmrca_cached_views import comparison_plots
+        ref = tmp_path / "genes.tsv"
+        ref.write_text("chrom\tstart\tend\tgene_id\tgene_name\tpLI\n22\t29400\t30000\tg1\tLow\t0.1\n"
+                       "22\t29000\t29900\tg2\tHigh\t0.99\n")
+        monkeypatch.setattr(pli, "REFERENCE", ref)
+        snapshot = SimpleNamespace(output=tmp_path / "partial_plots", source=args.source, sv_panel=panel,
+                                   popped_panel=True, chromosomes=[22], populations=["AFR"], threads=2)
+        snapshot.output.mkdir()
+        plot_completed(snapshot, Path(root))
+        assert (snapshot.output / "AFR/tmrca_4500_by_sv_af_ymax5pct.pdf").is_file()
+        assert (snapshot.output / "AFR/sv_pli_vs_tmrca_4500.png").is_file()
+        snapshot.hardmask_bed = snapshot.giab_repeat_bed = hardmask
+        comparison_plots(snapshot, [snapshot.output])
+        filtered = snapshot.output / "AFR/mask_filtered"
+        high = pd.read_csv(filtered / "top100_highest_gene_pli_with_sv.tsv", sep="\t")
+        low = pd.read_csv(filtered / "top100_lowest_gene_pli_with_sv.tsv", sep="\t")
+        top = pd.read_csv(filtered / "top100_highest_tmrca_windows_with_sv.tsv", sep="\t")
+        assert high.gene_id.tolist() == ["g2", "g1"] and low.gene_id.tolist() == ["g1", "g2"]
+        assert top.position_0based.tolist() == [30000]
+        assert top.sv_length_bp.tolist() == [59] and top.sv_af.tolist() == [.5]
+        assert top.sv_end_0based_exclusive.iloc[0] - top.sv_start_0based.iloc[0] == 1
+    else:
+        assert record["contract"]["input"]["path"] == str(merged)
     run = json.loads((result/"chr22.gamma_smc.tsv.run.json").read_text())
-    assert run["input_path"] == str(merged)
+    assert run["input_path"] == str(input_path)
     assert (result/"chr22.samples.txt").read_text().splitlines() == panel_names
     assert record["pairs_manifest"]["selection"] == "manifest_subset"
     def identities(path):
@@ -125,7 +167,38 @@ def test_replay_uses_merged_vcf_and_remaps_population_pairs(tmp_path, monkeypatc
     assert len(identities(result/"chr22.decoded_pairs.tsv")) == 10000
     monkeypatch.setattr(replay, "replay_one", lambda *args: pytest.fail("replayed a completed chromosome"))
     replay.prepare_replay(["AFR"], args)
+    if popped:
+        monkeypatch.setattr(replay, "cloud_object", lambda *args: pytest.fail("restaged a cached chromosome"))
+        monkeypatch.setattr(raw, "extract_af", lambda *args: pytest.fail("rescanned a cached BCF"))
+        replay.prepare_replay(["AFR"], args)
+        return
     with merged.open("ab") as f:
         f.write(b"corrupt")
     with pytest.raises(ValueError, match="checksum"):
         replay.prepare_replay(["AFR"], args)
+
+def test_popped_allele_specific_af_and_size_bounds(tmp_path):
+    import pandas as pd
+    import pysam
+    import tmrca_popped_panel as raw
+    header = pysam.VariantHeader()
+    header.contigs.add("chr1", length=50000)
+    header.formats.add("GT", 1, "String", "Genotype")
+    header.add_sample("B")
+    header.add_sample("A")
+    bcf = tmp_path / "popped.bcf"
+    with pysam.VariantFile(bcf, "wb", header=header) as writer:
+        r = writer.new_record(contig="chr1", start=199, alleles=("G", "G"+"A"*50, "G"+"T"*9999,
+                                                                   "G"+"C"*10000, "G"+"A"*49))
+        r.samples["A"]["GT"] = (1, 2)
+        r.samples["B"]["GT"] = (3, None)
+        writer.write(r)
+    sample = tmp_path / "samples"
+    sample.write_text("A\nB\n")
+    sig = {"EUR": {"samples": replay.sha256_file(sample)}}
+    raw.extract_af(bcf, tmp_path, 1, sig, {"EUR": sample}, 2)
+    result = pd.read_csv(tmp_path / "EUR/chr1.sv_af.tsv.gz", sep="\t")
+    assert result.sv_length_bp.tolist() == [50, 9999]
+    assert result.sv_an.tolist() == [3, 3] and result.sv_ac.tolist() == [1, 1]
+    assert result.af_eur.tolist() == pytest.approx([1/3, 1/3])
+    assert result.start.tolist() == [200, 200] and result.end.tolist() == [201, 201]

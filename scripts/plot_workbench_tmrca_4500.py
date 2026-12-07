@@ -120,16 +120,12 @@ def plot(table, pop, dest, *, ymax=None):
         labels.append(str(chrom))
         offset += pos[-1] + STEP
     ax.set_xticks(ticks, labels, rotation=90, fontsize=12)
-    ax.set(xlabel="Chromosome", ylabel="Fraction of valid pairs",
-           title=f"{pop}   |   Pairwise TMRCA < 4,500 years")
+    ax.set(xlabel="Chromosome", ylabel="Fraction of valid pairs")
+    fig.suptitle(f"{pop}   |   Pairwise TMRCA < 4,500 years")
     ax.set_xlim(-offset * .005 / 1e6, offset * 1.005 / 1e6)
-    ax.set_ylim(0, 1 if ymax is None else ymax)
-    if ymax is not None:
-        ax.yaxis.set_major_formatter(mpl.ticker.PercentFormatter(1, decimals=0))
     ax.spines[["right", "top"]].set_visible(False)
-    for ext in ("png", "pdf"):
-        fig.savefig(dest / f"tmrca_4500.{ext}", dpi=240)
-    plt.close(fig)
+    from tmrca_sv_frequency import save_manhattan
+    save_manhattan(fig, ax, table.frac_recent_4500, dest, "tmrca_4500", ymax)
 
 
 def replot_cached_population(task):
@@ -208,19 +204,19 @@ def population(pop, args):
                          ("sample_selection", "pairs_manifest", "summary", "bitmatrix")}
                          | {"decoder": r["contract"]["decoder"]} for c, r in records.items()}}
         if args.redecode_4500:
-            signature["unified_inputs"] = {str(c): r["contract"]["input"] for c, r in records.items()}
+            signature["popped_inputs" if args.popped_panel else "unified_inputs"] = {str(c): r["contract"]["input"] for c, r in records.items()}
         manifest = dest / "plot_manifest.json"
-        names = ("tmrca_4500.tsv.gz", "tmrca_4500.png", "tmrca_4500.pdf")
+        names = ("tmrca_4500.tsv.gz", "tmrca_4500.png", "tmrca_4500.pdf",
+                 "tmrca_4500_ymax5pct.png", "tmrca_4500_ymax5pct.pdf")
         if manifest.is_file():
             try:
                 old = json.loads(manifest.read_text())
             except ValueError:
                 old = {}
-            if old.get("inputs") == signature and all((dest / n).is_file() and
-                    digest(dest / n) == old.get("outputs", {}).get(n) for n in names):
-                if old.get("plot_layout") != 2:
-                    from tmrca_cached_views import refresh_views
-                    refresh_views(dest, pop, manifest.name)
+            if (old.get("inputs") == signature and (dest / names[0]).is_file()
+                    and digest(dest / names[0]) == old.get("outputs", {}).get(names[0])):
+                from tmrca_cached_views import refresh_views
+                refresh_views(dest, pop, manifest.name)
                 logging.info("%s: verified cached table and figures", pop)
                 return
         pattern = r"chr[0-9]+\.gamma_smc\.tsv"
@@ -237,7 +233,7 @@ def population(pop, args):
         table.to_csv(tmp / names[0], sep="\t", index=False, na_rep="NA")
         plot(table, pop, tmp)
         hashes = {n: digest(tmp / n) for n in names}
-        (tmp / manifest.name).write_text(json.dumps({"plot_layout": 2, "inputs": signature, "outputs": hashes,
+        (tmp / manifest.name).write_text(json.dumps({"plot_layout": 3, "inputs": signature, "outputs": hashes,
             "threads": args.threads, "output_dir": str(dest.resolve()),
             "missing_fractions": int(table.frac_recent_4500.isna().sum())}, indent=2))
         for name in (*names, manifest.name):
@@ -250,7 +246,7 @@ def snapshot_chromosome(task):
     pop, chrom, receipt, args = task
     saved = json.loads(receipt.read_text())
     settings = saved["inputs"]
-    expected = dict(mode="unified_truvari", cutoff_years=YEARS, step_bp=STEP,
+    expected = dict(mode="original_popped" if args.popped_panel else "unified_truvari", cutoff_years=YEARS, step_bp=STEP,
                     n_selected=TARGET, seed=SEED, source=args.source)
     if any(settings.get(k) != v for k, v in expected.items()):
         raise ValueError(f"{receipt}: replay settings differ from the requested run")
@@ -269,7 +265,7 @@ def snapshot_chromosome(task):
         record = json.loads((tmp / f"{stem}.plot-input.json").read_text())
         if check_record(record, pop, chrom) != TARGET or record["contract"]["input"] != settings["input"]:
             raise ValueError(f"{receipt}: inconsistent plot inputs")
-        if args.sv_panel:
+        if args.sv_panel and not args.popped_panel:
             panel = args.sv_panel.expanduser().resolve() / stem
             vcf = f"{stem}.unified.vcf.gz"
             merged_hash = json.loads((panel / "done.json").read_text())["artifacts"][vcf]
@@ -316,7 +312,10 @@ def plot_completed(args, root):
             args.chromosomes = chroms
             population(pop, args)
             by_chromosomes[tuple(chroms)].append(pop)
-        if args.sv_panel:
+        if args.popped_panel:
+            from tmrca_popped_panel import write_popped_plots
+            write_popped_plots(coverage, args, digest)
+        elif args.sv_panel:
             from tmrca_sv_frequency import write_sv_plots
             from tmrca_sv_pli import write_pli
             from tmrca_truvari_panel import panel_shards
@@ -342,7 +341,9 @@ def main():
     parser.add_argument("--billing-project", help="Optional explicit gcloud billing project override")
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--populations", choices=POPS, nargs="+")
-    parser.add_argument("--sv-panel", type=Path, help="Completed unified popped + lenient Truvari panel root")
+    parser.add_argument("--sv-panel", type=Path, help="Panel directory (original BCF cache with --popped-panel)")
+    parser.add_argument("--popped-panel", action="store_true",
+                        help="Use original popped BCFs, with --sv-panel pointing to a local BCF cache")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--replot-sv", action="store_true",
                       help="Update full and mask-filtered SV plots from cached final and partial population tables")
@@ -350,19 +351,23 @@ def main():
     parser.add_argument("--hardmask-bed", type=Path, help="Local GRCh38 exclusion BED, optionally gzip compressed")
     parser.add_argument("--giab-repeat-bed", type=Path, help="Local GIAB GRCh38 tandem repeat/homopolymer BED")
     mode.add_argument("--replot-5pct", action="store_true",
-                      help="Draw 0ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Å“5%% Manhattan views from cached final and partial plot tables")
+                      help="Draw 0-5%% Manhattan views from cached final and partial plot tables")
     mode.add_argument("--pli-only", action="store_true", help="Add gene pLI using completed local SV/TMRCA tables")
     mode.add_argument("--plot-completed", action="store_true",
                       help="Plot completed local replays by population under OUTPUT/partial_plots")
     parser.add_argument("--redecode-4500", action="store_true",
-                        help="Decode the merged --sv-panel at 4,500 years using population manifests from --source")
+                        help="Decode the selected --sv-panel at 4,500 years using population manifests from --source")
     args = parser.parse_args()
+    if args.popped_panel and not args.sv_panel:
+        parser.error("--popped-panel requires --sv-panel with the local BCF cache directory")
+    if args.popped_panel and not (args.redecode_4500 or args.plot_completed or args.replot_sv or args.pli_only or args.replot_5pct):
+        parser.error("Use --redecode-4500 to prepare popped decodes or select a cached plotting mode")
     cloud = args.source.startswith("gs://")
     args.project_args = ["--billing-project", args.billing_project] if args.billing_project else []
     if args.threads < 1:
         parser.error("Use at least one thread")
     args.source = args.source.rstrip("/")
-    replay_root = args.output / "unified_decode_4500"
+    replay_root = args.output / ("popped_decode_4500" if args.popped_panel else "unified_decode_4500")
     if args.plot_completed:
         args.output = args.output / "partial_plots"
     args.output.mkdir(parents=True, exist_ok=True)
@@ -402,7 +407,7 @@ def main():
         if not cloud:
             parser.error("--redecode-4500 expects the original gs:// run as --source")
         if not args.sv_panel:
-            parser.error("--redecode-4500 requires the merged VCF directory via --sv-panel")
+            parser.error("--redecode-4500 requires the panel directory via --sv-panel")
         import fcntl
         from replay_tmrca_4500 import prepare_replay
         # Hold the lock until the dependent plots have finished reading the new tables.
@@ -415,7 +420,10 @@ def main():
     with plot_lock(args.output) if args.sv_panel else nullcontext():
         for pop in pops:
             population(pop, args)
-        if args.sv_panel:
+        if args.popped_panel:
+            from tmrca_popped_panel import write_popped_plots
+            write_popped_plots({pop: args.chromosomes for pop in pops}, args, digest)
+        elif args.sv_panel:
             from tmrca_sv_frequency import write_sv_plots
             from tmrca_truvari_panel import panel_shards
             write_sv_plots(pops, args, digest, panel_shards(pops, args, sync))

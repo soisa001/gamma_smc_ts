@@ -143,7 +143,9 @@ def write_pli(output, pops, threads, digest):
             raise ValueError(f"{tmrca}: TMRCA checksum differs from the SV run")
         shards = []
         for source, checksum in sorted(saved["sv_shards"].items()):
-            path = output/"unified_sv_af"/Path(source).name
+            path = Path(source)
+            if not path.is_file() and "panel_source" not in saved:
+                path = output/"unified_sv_af"/path.name
             if path not in verified:
                 verified[path] = digest(path)
             if verified[path] != checksum:
@@ -170,6 +172,8 @@ def write_pli(output, pops, threads, digest):
     for shards, jobs in batches.items():
         def load(path):
             sv = read_sv_table(path, [p for p, _ in jobs])
+            if sv.empty:
+                return annotate_genes(sv, genes.iloc[:0])
             if sv.chrom.nunique() != 1:
                 raise ValueError(f"{path}: expected one chromosome")
             return annotate_genes(sv, genes.loc[genes.chrom == sv.chrom.iloc[0]])

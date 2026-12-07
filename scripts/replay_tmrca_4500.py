@@ -1,4 +1,4 @@
-"""Decode population haplotype pairs from the completed unified Truvari panel."""
+"""Decode population haplotype pairs from the selected chromosome panel."""
 
 import base64
 import json
@@ -67,7 +67,7 @@ def original_mask(record, scratch, flags):
 
 
 def panel_pairs(source, st, original, panel_names, output):
-    """Translate ordered manifest haplotypes into the merged VCF's sample order."""
+    """Translate ordered manifest haplotypes into the panel's sample order."""
     sample_path = source / f"{st}.samples.txt"
     pair_path = source / f"{st}.pairs.tsv"
     if (sha256_file(sample_path) != original["sample_selection"]["sha256"]
@@ -138,7 +138,7 @@ def replay_one(original, dest, source, chrom, vcf, identity, panel_names, length
         if pairs is None:
             (tmp/f"{st}.selected.tsv").write_text("\n".join(decoded) + "\n")
         if length and run["n_output_positions"] != (length + STEP - 1)//STEP:
-            raise ValueError(f"{pop} {st}: incomplete merged-panel coordinate grid")
+            raise ValueError(f"{pop} {st}: incomplete panel coordinate grid")
         record = {"contract": {"population": pop, "chromosome": chrom, "input": identity, "decoder": {
                   **d, "threshold_years": YEARS, "threshold_years_all": [YEARS], "stride_bp": STEP,
                   "recent_call": "mean", "threads": threads, "n_random_pairs": TARGET, "pairs_seed": SEED}},
@@ -168,8 +168,11 @@ def merged_chromosomes(panel):
 
 def prepare_replay(pops, args):
     panel = args.sv_panel.expanduser().resolve()
-    chroms = merged_chromosomes(panel)
-    root = args.output / "unified_decode_4500"
+    popped = getattr(args, "popped_panel", False)
+    if popped:
+        import tmrca_popped_panel as raw
+    chroms = list(CHROMS) if popped else merged_chromosomes(panel)
+    root = args.output / ("popped_decode_4500" if popped else "unified_decode_4500")
     root.mkdir(parents=True, exist_ok=True)
     for pop in pops:
         dest = root/"manifests"/pop
@@ -181,12 +184,40 @@ def prepare_replay(pops, args):
     ready = False
     for chrom in chroms:
         st = f"chr{chrom}"
-        vcf = panel/st/f"{st}.unified.vcf.gz"
-        expected = json.loads((vcf.parent/"done.json").read_text())["artifacts"][vcf.name]
-        stamp = vcf.stat()
-        identity = {"path": str(vcf), "sha256": expected, "size_bytes": stamp.st_size,
-                    "mtime_ns": stamp.st_mtime_ns}
+        if popped:
+            identity = raw.source_identity(chrom, args.project_args)
+            name = identity["uri"].split("/")[-1]
+        else:
+            vcf = panel/st/f"{st}.unified.vcf.gz"
+            expected = json.loads((vcf.parent/"done.json").read_text())["artifacts"][vcf.name]
+            stamp = vcf.stat()
+            identity = {"path": str(vcf), "sha256": expected, "size_bytes": stamp.st_size,
+                        "mtime_ns": stamp.st_mtime_ns}
         with tempfile.TemporaryDirectory(dir=root) as directory:
+            if popped:
+                vcf = None
+                def stage():
+                    local = panel / name
+                    if not local.is_file():
+                        prior = Path.home() / "popped_full_same_original_pos_p70" / st / "inputs" / name
+                        if prior.is_file():
+                            local = prior
+                    return cloud_object({**identity, "local_path": str(local)},
+                                        Path(directory) / "bcf", args.project_args)
+                cache = args.output / "popped_sv_af"
+                signatures, sample_paths = {}, {}
+                for pop in pops:
+                    source = root / "manifests" / pop
+                    original = json.loads((source / f"{st}.complete.json").read_text())
+                    sig = {"panel": identity, "population": pop, "samples": original["sample_selection"]["sha256"],
+                           "af_policy": raw.AF_POLICY}
+                    if not raw.cached_af(cache, pop, st, sig):
+                        signatures[pop] = sig
+                        sample_paths[pop] = source / f"{st}.samples.txt"
+                if signatures:
+                    logging.info("Preparing %s popped AF from %s for %s", st, identity, list(signatures))
+                    vcf = stage()
+                    raw.extract_af(vcf, cache, chrom, signatures, sample_paths, args.threads)
             masks = {}
             panel_names = None
             for pop in pops:
@@ -197,7 +228,7 @@ def prepare_replay(pops, args):
                 contract = original["contract"]
                 if (contract["population"], contract["chromosome"]) != (pop, chrom):
                     raise ValueError(f"{pop} {st}: unexpected source manifest")
-                signature = {"mode": "unified_truvari", "source": args.source, "input": identity,
+                signature = {"mode": raw.MODE if popped else "unified_truvari", "source": args.source, "input": identity,
                              "samples": original["sample_selection"]["sha256"],
                              "pairs": original["pairs_manifest"]["sha256"], "cutoff_years": YEARS,
                              "n_selected": TARGET, "step_bp": STEP, "seed": SEED,
@@ -209,10 +240,12 @@ def prepare_replay(pops, args):
                     old = {}
                 if old.get("inputs") == signature and old.get("outputs") and all(
                         (dest/name).is_file() and sha256_file(dest/name) == h for name,h in old["outputs"].items()):
-                    logging.info("Verified merged-panel decode cache for %s %s", pop, st)
+                    logging.info("Verified panel decode cache for %s %s", pop, st)
                     continue
                 if panel_names is None:
-                    if sha256_file(vcf) != expected:
+                    if popped and vcf is None:
+                        vcf = stage()
+                    if not popped and sha256_file(vcf) != expected:
                         raise ValueError(f"{vcf}: checksum differs from merged panel receipt")
                     with pysam.VariantFile(vcf) as reader:
                         panel_names = list(reader.header.samples)

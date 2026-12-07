@@ -16,15 +16,16 @@ from plot_workbench_tmrca_4500 import POPS, digest, plot, plot_lock
 from tmrca_sv_frequency import annotate_chromosome, heatmap, manhattan, mpl, read_sv_table
 import tmrca_sv_pli as pli_plots
 from tmrca_sv_pli import pli_heatmap
+import tmrca_sv_candidates as candidates
 
 HARDMASK = "gs://rw-migration-aou-rw-fa99430f/hardmask.hg38.v4.over99.bed"
 GIAB = ("https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/genome-stratifications/"
         "v3.6/GRCh38@all/LowComplexity/GRCh38_AllTandemRepeatsandHomopolymers_slop5.bed.gz")
 GIAB_MD5 = "05a302a437da3f3514106d3eedd62696"
 VIEWS = {
-    "plot_manifest.json": ("tmrca_4500.tsv.gz", (plot,), ("tmrca_4500",)),
+    "plot_manifest.json": ("tmrca_4500.tsv.gz", (plot,), ("tmrca_4500", "tmrca_4500_ymax5pct")),
     "sv_plot_manifest.json": ("tmrca_4500_by_sv_af.tsv.gz", (manhattan, heatmap),
-                              ("tmrca_4500_by_sv_af", "sv_af_vs_tmrca_4500")),
+                              ("tmrca_4500_by_sv_af", "tmrca_4500_by_sv_af_ymax5pct", "sv_af_vs_tmrca_4500")),
     "sv_pli_manifest.json": ("genic_sv_pli.tsv.gz", (pli_heatmap,), ("sv_pli_vs_tmrca_4500",)),
 }
 
@@ -40,7 +41,8 @@ def refresh_views(dest, pop, manifest_name):
     if digest(dest / table) != saved["outputs"][table]:
         raise ValueError(f"{dest / table}: cached table checksum mismatch")
     names = [f"{stem}.{ext}" for stem in stems for ext in ("png", "pdf")]
-    if saved.get("plot_layout") == 2 and valid_outputs(dest, saved["outputs"], names):
+    layout = 2 if manifest_name == "sv_pli_manifest.json" else 3
+    if saved.get("plot_layout") == layout and valid_outputs(dest, saved["outputs"], names):
         return saved
     if manifest_name == "sv_pli_manifest.json":
         cols = ["sv_pli", "frac_recent_4500"]
@@ -54,7 +56,7 @@ def refresh_views(dest, pop, manifest_name):
         for render in renderers:
             render(frame, pop, tmp)
         saved["outputs"].update({n: digest(tmp / n) for n in names})
-        saved["plot_layout"] = 2
+        saved["plot_layout"] = layout
         if manifest_name == "sv_plot_manifest.json":
             for key in ("zoom_xmax", "x_bin_width", "y_bin_width"):
                 saved["inputs"].pop(key, None)
@@ -75,7 +77,7 @@ def mask_files(args):
             "--format=value(generation,size,crc32c_hash)", *args.project_args], text=True).strip()
         staged = folder / HARDMASK.split("/")[-1]
         if not staged.is_file():
-            first = next((base / "unified_decode_4500/manifests").glob("*/chr1.complete.json"), None)
+            first = next(base.glob("*_decode_4500/manifests/*/chr1.complete.json"), None)
             if first:
                 spec = json.loads(first.read_text())["contract"].get("mask") or {}
                 if spec.get("uri") == HARDMASK and spec.get("source_local_path"):
@@ -143,12 +145,16 @@ def filtered_plots(root, jobs, tracks, get_index, threads):
         dest = root / pop
         output = dest / "mask_filtered"
         output.mkdir(exist_ok=True)
-        inputs = {"schema": 1, "plot_layout": 2, "tracks": tracks, "exclude": "any BED overlap with cached SV span",
+        inputs = {"schema": 1, "plot_layout": 3, "tracks": tracks, "exclude": "any BED overlap with cached SV span",
                   "sv_run": af["inputs"], "genic_sv_pli_sha256": pli["outputs"]["genic_sv_pli.tsv.gz"],
                   "x_bin_width": .02, "tmrca_bin_width": .0025, "tmrca_zoom": .05, "manhattan_ymax": 1}
         manifest = output / "manifest.json"
         names = ["tmrca_4500_by_sv_af.tsv.gz", *[f"{stem}.{ext}" for stem in
-                 ("tmrca_4500_by_sv_af", "sv_af_vs_tmrca_4500", "sv_pli_vs_tmrca_4500") for ext in ("png", "pdf")]]
+                 ("tmrca_4500_by_sv_af", "tmrca_4500_by_sv_af_ymax5pct", "sv_af_vs_tmrca_4500", "sv_pli_vs_tmrca_4500") for ext in ("png", "pdf")]]
+        if "panel_source" in af["inputs"]:
+            inputs["candidates"] = {"top_n": 100, "population_af": ">0", "gene_score": "gene pLI",
+                                    "ties": "chromosome, start, gene ID", "reference_sha256": pli["inputs"]["reference_sha256"]}
+            names.extend(candidates.FILES)
         if manifest.is_file():
             try:
                 old = json.loads(manifest.read_text())
@@ -158,10 +164,12 @@ def filtered_plots(root, jobs, tracks, get_index, threads):
                 logging.info("%s: verified cached filtered plots in %s", pop, output)
                 continue
         grid = pd.read_csv(dest / "tmrca_4500.tsv.gz", sep="\t")
-        shards = {Path(p).name: h for p, h in af["inputs"]["sv_shards"].items()}
+        shards = {Path(p).name: (Path(p), h) for p, h in af["inputs"]["sv_shards"].items()}
         for chrom, group in grid.groupby("chromosome"):
-            shard = root / "unified_sv_af" / f"chr{chrom}.sv_af.tsv.gz"
-            work[shard, shards[shard.name], chrom].append((pop, group))
+            shard, expected = shards[f"chr{chrom}.sv_af.tsv.gz"]
+            if not shard.is_file() and "panel_source" not in af["inputs"]:
+                shard = root / "unified_sv_af" / shard.name
+            work[shard, expected, chrom].append((pop, group))
         pending[pop] = inputs, names
     if not pending:
         return
@@ -176,20 +184,30 @@ def filtered_plots(root, jobs, tracks, get_index, threads):
             raise ValueError(f"{path}: unexpected chromosome")
         kept = alleles.loc[outside_mask(alleles, chrom, index)]
         logging.info("%s: retained %d/%d SVs for %s", path, len(kept), len(alleles), [p for p, _ in groups])
-        return [(p, annotate_chromosome(grid, kept, "af_" + p.lower(), chromosome_present=True))
-                for p, grid in groups]
+        results = []
+        for pop, grid in groups:
+            frame = annotate_chromosome(grid, kept, "af_" + pop.lower(), chromosome_present=True)
+            hits = candidates.window_hits(frame, kept, pop) if "candidates" in pending[pop][0] else None
+            results.append((pop, frame, hits))
+        return results
 
-    annotated = defaultdict(list)
+    annotated, window_results = defaultdict(list), defaultdict(list)
     with ThreadPoolExecutor(max_workers=threads) as pool:
         for result in pool.map(annotate, work.items()):
-            for pop, frame in result:
+            for pop, frame, hits in result:
                 annotated[pop].append(frame)
+                if hits is not None:
+                    window_results[pop].append(hits)
+    genes = None
     for pop, (inputs, names) in pending.items():
         dest = root / pop
         output = dest / "mask_filtered"
         grid = pd.concat(annotated.pop(pop)).sort_values(["chromosome", "position_0based"])
-        genic = pd.read_csv(dest / "genic_sv_pli.tsv.gz", sep="\t",
-                            usecols=["chrom", "start", "end", "sv_pli", "frac_recent_4500"])
+        cols = {"chrom", "start", "end", "sv_pli", "frac_recent_4500"}
+        if "candidates" in inputs:
+            cols.update([*candidates.SV_COLUMNS, "gene_ids", "gene_symbols", "tmrca_valid_bp"])
+        genic = pd.read_csv(dest / "genic_sv_pli.tsv.gz", sep="\t", usecols=list(cols),
+                            dtype={"vcf_id": "string"})
         keep = np.zeros(len(genic), dtype=bool)
         for chrom, group in genic.groupby("chrom"):
             keep[group.index] = outside_mask(group, chrom, index)
@@ -200,6 +218,11 @@ def filtered_plots(root, jobs, tracks, get_index, threads):
             manhattan(grid, label, tmp)
             heatmap(grid, label, tmp)
             pli_heatmap(genic.loc[keep], label, tmp)
+            if "candidates" in inputs:
+                if genes is None:
+                    genes = pd.read_csv(pli_plots.REFERENCE, sep="\t", comment="#", keep_default_na=False,
+                                        na_values={"pLI": ["NA"]})
+                candidates.write_candidates(tmp, pop, genic.loc[keep], genes, window_results.pop(pop))
             (tmp / "manifest.json").write_text(json.dumps({
                 "inputs": inputs, "threads": threads, "genic_svs": len(genic),
                 "retained_genic_svs": int(keep.sum()), "window_counts": grid.sv_status.value_counts().to_dict(),
@@ -237,6 +260,10 @@ def comparison_plots(args, roots):
             need_pli = []
             for pop in pops:
                 dest = root / pop
+                if getattr(args, "popped_panel", False):
+                    recorded = json.loads((dest / "plot_manifest.json").read_text())["inputs"]
+                    if "popped_inputs" not in recorded:
+                        raise ValueError(f"{dest}: cached decodes do not use the original popped panel")
                 tmrca = refresh_views(dest, pop, "plot_manifest.json")
                 af = refresh_views(dest, pop, "sv_plot_manifest.json")
                 if af["inputs"]["tmrca_sha256"] != tmrca["outputs"]["tmrca_4500.tsv.gz"]:
