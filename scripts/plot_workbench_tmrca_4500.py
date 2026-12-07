@@ -349,6 +349,8 @@ def main():
     panels.add_argument("--popped-panel", action="store_true",
                         help="Use original popped BCFs, with --sv-panel pointing to a local BCF cache")
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--sv-af-histogram", action="store_true",
+                      help="Compare masked and unmasked merged-panel SV allele and window AF distributions")
     mode.add_argument("--cluster-cutoff", type=float, metavar="FRACTION",
                       help="Report consecutive above-threshold strides and overlapping genes from cached TMRCA")
     parser.add_argument("--annotate-peaks", action="store_true",
@@ -366,6 +368,8 @@ def main():
     parser.add_argument("--redecode-4500", action="store_true",
                         help="Decode the selected --sv-panel at 4,500 years using population manifests from --source")
     args = parser.parse_args()
+    if args.sv_af_histogram and not args.merged_panel:
+        parser.error("--sv-af-histogram requires --merged-panel")
     if args.annotate_peaks and args.cluster_cutoff is None:
         parser.error("--annotate-peaks requires --cluster-cutoff")
     if args.popped_panel and not args.sv_panel:
@@ -384,6 +388,10 @@ def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
                         handlers=[logging.FileHandler(args.output / "run.log"), logging.StreamHandler()])
     logging.getLogger("fontTools").setLevel(logging.WARNING)
+    if args.sv_af_histogram:
+        from tmrca_af_histogram import run_histograms
+        run_histograms(args)
+        return
     if args.cluster_cutoff is not None:
         from tmrca_cluster_report import report_clusters
         report_clusters(args)
