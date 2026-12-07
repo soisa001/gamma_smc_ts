@@ -158,9 +158,6 @@ def replay_one(original, dest, source, chrom, vcf, identity, panel_names, length
 
 def merged_chromosomes(panel):
     chroms = list(CHROMS)
-    if 22 in chroms and not (panel/"chr22/done.json").is_file():
-        chroms.remove(22)
-        logging.warning("chr22 has no completed unified VCF yet. Rerun after its panel build to include it.")
     for chrom in chroms:
         folder = panel/f"chr{chrom}"
         for path in (folder/"done.json", folder/f"chr{chrom}.unified.vcf.gz"):
