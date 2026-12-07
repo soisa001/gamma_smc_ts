@@ -111,12 +111,20 @@ def test_replay_uses_selected_panel_and_remaps_population_pairs(tmp_path, monkey
         crc = base64.b64encode(crc32c.value(input_path.read_bytes()).to_bytes(4, "big")).decode()
         identity = {"uri": uri, "cloud_fingerprint": f"2 {input_path.stat().st_size} {crc}"}
         monkeypatch.setattr(raw, "source_identity", lambda c, flags: identity)
+    if popped:
+        from copy import copy
+        merged_args = copy(args)
+        merged_args.popped_panel = False
+        merged_args.output = tmp_path/"donor"
+        replay.prepare_replay(["AFR"], merged_args)
+        args.reuse_merged_decodes = merged_args.output
     root, chroms = replay.prepare_replay(["AFR"], args)
     assert chroms == [22]
     result = Path(root)/"AFR/chromosomes"
     record = json.loads((result/"chr22.plot-input.json").read_text())
     if popped:
-        assert record["contract"]["input"] == identity
+        assert record["popped_sv_input"] == identity
+        assert record["decode_origin"]["input"]["path"] == str(merged)
         import pandas as pd
         af = pd.read_csv(tmp_path / "popped_sv_af/AFR/chr22.sv_af.tsv.gz", sep="\t")
         assert af.af_afr.tolist() == [.5]
@@ -140,13 +148,23 @@ def test_replay_uses_selected_panel_and_remaps_population_pairs(tmp_path, monkey
         low = pd.read_csv(filtered / "top100_lowest_gene_pli_with_sv.tsv", sep="\t")
         top = pd.read_csv(filtered / "top100_highest_tmrca_windows_with_sv.tsv", sep="\t")
         assert high.gene_id.tolist() == ["g2", "g1"] and low.gene_id.tolist() == ["g1", "g2"]
+        assert high["rank"].tolist() == low["rank"].tolist() == [1, 1]
+        assert (filtered/"regional_plots"/"top100_highest_gene_pli_with_sv.rank01.pdf").is_file()
+        assert (snapshot.output/"AFR/observed_sv/no_mask/sv_af_vs_tmrca_4500.png").is_file()
+        from tmrca_af_histogram import run_histograms
+        from tmrca_cluster_report import report_clusters
+        run_histograms(snapshot)
+        assert "original popped panel" in (snapshot.output/"AFR/observed_sv/af_histogram/comparison.txt").read_text()
+        snapshot.cluster_cutoff, snapshot.annotate_peaks = .012, True
+        report_clusters(snapshot)
+        assert (snapshot.output/"AFR/tmrca_clusters_gt1p2pct_ymax5pct_annotated.pdf").is_file()
         assert top.position_0based.tolist() == [30000]
         assert top.sv_length_bp.tolist() == [59] and top.sv_af.tolist() == [.5]
         assert top.sv_end_0based_exclusive.iloc[0] - top.sv_start_0based.iloc[0] == 1
     else:
         assert record["contract"]["input"]["path"] == str(merged)
     run = json.loads((result/"chr22.gamma_smc.tsv.run.json").read_text())
-    assert run["input_path"] == str(input_path)
+    assert run["input_path"] == str(merged)
     assert (result/"chr22.samples.txt").read_text().splitlines() == panel_names
     assert record["pairs_manifest"]["selection"] == "manifest_subset"
     def identities(path):

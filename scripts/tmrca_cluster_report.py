@@ -106,6 +106,7 @@ def report_clusters(args):
             (tmp/receipt.name).write_text(json.dumps(dict(
                 source=str(path), tmrca_sha256=expected, genes=str(TRACKS[0]), genes_sha256=digest(TRACKS[0]),
                 population=pop, chromosomes=chroms, source_panel=panel_key, tmrca_years=YEARS,
+                reused_decodes=run.get("reused_decodes", {}),
                 strict_cutoff=cutoff, step_bp=STEP, flank_bp=FLANK, allowed_missing_strides=0,
                 peak_tie_break="leftmost", threads=args.threads, n_clusters=len(result),
                 n_valid_strides=int(grid.frac_recent_4500.notna().sum()), output_sha256=digest(tmp/target.name),

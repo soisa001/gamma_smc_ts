@@ -17,7 +17,7 @@ from gamma_smc_aou.decoder import run_within_decoder
 from gamma_smc_aou.workbench import (
     build_workbench_callable_mask, read_sample_list, sha256_file, validate_pairs_manifest,
 )
-from plot_workbench_tmrca_4500 import CHROMS, SEED, STEP, TARGET, YEARS, chromosome_table, sync
+from plot_workbench_tmrca_4500 import CHROMS, SEED, STEP, TARGET, YEARS, check_record, chromosome_table, sync
 
 
 def cloud_object(record, folder, flags):
@@ -166,6 +166,44 @@ def merged_chromosomes(panel):
     return chroms
 
 
+def borrow_decode(receipt, dest, pop, chrom, signature, matched_samples):
+    """Import only decode outputs. Preserve the actual merged VCF identity in the record."""
+    st = f"chr{chrom}"
+    donor = json.loads(receipt.read_text())
+    expected = dict(signature, mode="unified_truvari", input=donor["inputs"]["input"])
+    if donor["inputs"] != expected:
+        logging.info("%s: merged replay settings differ; decoding the popped BCF", receipt)
+        return None
+    hashes = donor["outputs"]
+    if hashes[f"{st}.samples.txt"] != matched_samples:
+        logging.info("%s: matched sample manifest differs; decoding the popped BCF", receipt)
+        return None
+    with tempfile.TemporaryDirectory(dir=dest) as directory:
+        tmp = Path(directory)
+        suffixes = ["gamma_smc.tsv", "samples.txt", "selected.tsv", "decoded_pairs.tsv", "plot-input.json"]
+        if f"{st}.gamma_smc.tsv.run.json" in hashes:
+            suffixes.append("gamma_smc.tsv.run.json")
+        for suffix in suffixes:
+            name = f"{st}.{suffix}"
+            shutil.copyfile(receipt.parent/name, tmp/name)
+            if sha256_file(tmp/name) != hashes[name]:
+                raise ValueError(f"{receipt}: {name} checksum mismatch")
+        marker = tmp/f"{st}.plot-input.json"
+        record = json.loads(marker.read_text())
+        if (check_record(record, pop, chrom) != TARGET or record["contract"]["input"] != donor["inputs"]["input"] or
+                record["pairs_manifest"]["sha256"] != hashes[f"{st}.decoded_pairs.tsv"] or
+                record["sample_selection"]["sha256"] != matched_samples):
+            raise ValueError(f"{receipt}: inconsistent merged decode metadata")
+        record["popped_sv_input"] = signature["input"]
+        record["decode_origin"] = {"panel": "merged", "receipt": str(receipt), "input": donor["inputs"]["input"]}
+        chromosome_table(tmp, record, chrom)
+        marker.write_text(json.dumps(record))
+        outputs = {p.name: sha256_file(p) for p in tmp.iterdir()}
+        for name in outputs:
+            (tmp/name).replace(dest/name)
+    return outputs
+
+
 def prepare_replay(pops, args):
     panel = args.sv_panel.expanduser().resolve()
     popped = getattr(args, "popped_panel", False)
@@ -238,10 +276,26 @@ def prepare_replay(pops, args):
                     old = json.loads(receipt.read_text())
                 except (ValueError, FileNotFoundError):
                     old = {}
-                if old.get("inputs") == signature and old.get("outputs") and all(
+                donor_root = getattr(args, "reuse_merged_decodes", None) if popped else None
+                donor = donor_root/"unified_decode_4500"/pop/"chromosomes"/receipt.name if donor_root else None
+                origin = old.get("merged_receipt")
+                reusable = origin is None or (donor and str(donor) == origin["path"] and
+                            (not donor.is_file() or sha256_file(donor) == origin["sha256"]))
+                if reusable and old.get("inputs") == signature and old.get("outputs") and all(
                         (dest/name).is_file() and sha256_file(dest/name) == h for name,h in old["outputs"].items()):
                     logging.info("Verified panel decode cache for %s %s", pop, st)
                     continue
+                if donor and donor.is_file():
+                    matched = json.loads((cache/pop/f"{st}.json").read_text())["matched_samples_sha256"]
+                    donor_hash = sha256_file(donor)
+                    outputs = borrow_decode(donor, dest, pop, chrom, signature, matched)
+                    if outputs:
+                        temporary = receipt.with_suffix(".tmp")
+                        temporary.write_text(json.dumps(dict(inputs=signature, outputs=outputs,
+                            merged_receipt=dict(path=str(donor), sha256=donor_hash)), indent=2))
+                        temporary.replace(receipt)
+                        logging.info("%s %s: reused SNV decode from %s", pop, st, donor)
+                        continue
                 if panel_names is None:
                     if popped and vcf is None:
                         vcf = stage()

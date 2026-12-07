@@ -167,6 +167,7 @@ def filtered_plots(root, jobs, tracks, get_index, threads):
                  ("tmrca_4500_by_sv_af", "tmrca_4500_by_sv_af_ymax5pct", "sv_af_vs_tmrca_4500", "sv_pli_vs_tmrca_4500") for ext in ("png", "pdf")]]
         if "panel_source" in af["inputs"]:
             inputs["candidates"] = {"top_n": 100, "population_af": ">0", "gene_score": "gene pLI",
+                                    "regions": "rank to 100 disjoint loci; merge overlapping or touching members",
                                     "ties": "chromosome, start, gene ID", "reference_sha256": pli["inputs"]["reference_sha256"]}
             names.extend(candidates.FILES)
         if manifest.is_file():
@@ -205,8 +206,11 @@ def filtered_plots(root, jobs, tracks, get_index, threads):
         logging.info("%s: retained %d/%d SVs for %s", path, len(kept), len(alleles), [p for p, _ in groups])
         results = []
         for pop, grid in groups:
-            frame = annotate_chromosome(grid, kept, "af_" + pop.lower(), chromosome_present=True)
-            hits = candidates.window_hits(frame, kept, pop) if "candidates" in pending[pop][0] else None
+            column = "af_" + pop.lower()
+            distinct = "candidates" in pending[pop][0]
+            observed = kept.loc[kept[column] > 0] if distinct else kept
+            frame = annotate_chromosome(grid, observed, column, chromosome_present=True)
+            hits = candidates.window_hits(frame, observed, pop, distinct=True) if distinct else None
             results.append((pop, frame, hits))
         return results
 
@@ -241,7 +245,7 @@ def filtered_plots(root, jobs, tracks, get_index, threads):
                 if genes is None:
                     genes = pd.read_csv(pli_plots.REFERENCE, sep="\t", comment="#", keep_default_na=False,
                                         na_values={"pLI": ["NA"]})
-                candidates.write_candidates(tmp, pop, genic.loc[keep], genes, window_results.pop(pop))
+                candidates.write_candidates(tmp, pop, genic.loc[keep], genes, window_results.pop(pop), distinct=True)
             (tmp / "manifest.json").write_text(json.dumps({
                 "inputs": inputs, "threads": threads, "genic_svs": len(genic),
                 "retained_genic_svs": int(keep.sum()), "window_counts": grid.sv_status.value_counts().to_dict(),
@@ -311,5 +315,11 @@ def comparison_plots(args, roots):
                     completed_merged.add(pop)
             else:
                 filtered_plots(root, jobs, tracks(), index, args.threads)
+                if getattr(args, "popped_panel", False):
+                    from tmrca_merged_views import merged_views
+                    from tmrca_region_plots import regional_plots
+                    for pop, (af, pli) in jobs.items():
+                        merged_views(root, pop, af, pli, tracks(), index, args, modes=("no_mask",))
+                        regional_plots(root/pop, pop, source=root/pop/"mask_filtered")
     if not found:
         raise FileNotFoundError("No completed population SV plots found. Use --plot-completed to build a snapshot.")

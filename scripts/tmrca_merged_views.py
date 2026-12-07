@@ -107,11 +107,11 @@ def candidate_details(task):
     return pd.DataFrame(rows.values(), columns=DETAILS)
 
 
-def merged_views(root, pop, af, pli, tracks, get_index, args):
+def merged_views(root, pop, af, pli, tracks, get_index, args, *, modes=("no_mask", "mask_filtered")):
     dest = root / pop
     run = json.loads((dest / "plot_manifest.json").read_text())["inputs"]
     pending = {}
-    for mode in ("no_mask", "mask_filtered"):
+    for mode in modes:
         out = dest / "observed_sv" / mode
         out.mkdir(parents=True, exist_ok=True)
         names = FIGURES + (list(FILES) if mode == "mask_filtered" else [])

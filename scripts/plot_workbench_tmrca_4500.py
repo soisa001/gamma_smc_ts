@@ -204,7 +204,11 @@ def population(pop, args):
                          ("sample_selection", "pairs_manifest", "summary", "bitmatrix")}
                          | {"decoder": r["contract"]["decoder"]} for c, r in records.items()}}
         if args.redecode_4500:
-            signature["popped_inputs" if args.popped_panel else "unified_inputs"] = {str(c): r["contract"]["input"] for c, r in records.items()}
+            signature["popped_inputs" if args.popped_panel else "unified_inputs"] = {
+                str(c): r.get("popped_sv_input", r["contract"]["input"]) for c, r in records.items()}
+            origins = {str(c): r["decode_origin"] for c, r in records.items() if "decode_origin" in r}
+            if origins:
+                signature["reused_decodes"] = origins
         manifest = dest / "plot_manifest.json"
         names = ("tmrca_4500.tsv.gz", "tmrca_4500.png", "tmrca_4500.pdf",
                  "tmrca_4500_ymax5pct.png", "tmrca_4500_ymax5pct.pdf")
@@ -263,7 +267,7 @@ def snapshot_chromosome(task):
             if digest(tmp / name) != saved["outputs"][name]:
                 raise ValueError(f"{receipt.parent / name}: checksum differs from {receipt}")
         record = json.loads((tmp / f"{stem}.plot-input.json").read_text())
-        if check_record(record, pop, chrom) != TARGET or record["contract"]["input"] != settings["input"]:
+        if check_record(record, pop, chrom) != TARGET or record.get("popped_sv_input", record["contract"]["input"]) != settings["input"]:
             raise ValueError(f"{receipt}: inconsistent plot inputs")
         if args.sv_panel and not args.popped_panel:
             panel = args.sv_panel.expanduser().resolve() / stem
@@ -343,6 +347,8 @@ def main():
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--populations", choices=POPS, nargs="+")
     parser.add_argument("--sv-panel", type=Path, help="Panel directory (original BCF cache with --popped-panel)")
+    parser.add_argument("--reuse-merged-decodes", type=Path,
+                        help="Merged results root containing compatible unified_decode_4500 chromosome receipts")
     panels = parser.add_mutually_exclusive_group()
     panels.add_argument("--merged-panel", action="store_true",
                         help="Generate merged-panel candidate tables from the cached analysis")
@@ -350,7 +356,7 @@ def main():
                         help="Use original popped BCFs, with --sv-panel pointing to a local BCF cache")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--sv-af-histogram", action="store_true",
-                      help="Compare masked and unmasked merged-panel SV allele and window AF distributions")
+                      help="Compare masked and unmasked SV allele and window AF distributions for the selected panel")
     mode.add_argument("--cluster-cutoff", type=float, metavar="FRACTION",
                       help="Report consecutive above-threshold strides and overlapping genes from cached TMRCA")
     parser.add_argument("--annotate-peaks", action="store_true",
@@ -368,13 +374,15 @@ def main():
     parser.add_argument("--redecode-4500", action="store_true",
                         help="Decode the selected --sv-panel at 4,500 years using population manifests from --source")
     args = parser.parse_args()
-    if args.sv_af_histogram and not args.merged_panel:
-        parser.error("--sv-af-histogram requires --merged-panel")
+    if args.sv_af_histogram and not (args.merged_panel or args.popped_panel):
+        parser.error("--sv-af-histogram requires --merged-panel or --popped-panel")
+    if args.reuse_merged_decodes and not args.popped_panel:
+        parser.error("--reuse-merged-decodes requires --popped-panel")
     if args.annotate_peaks and args.cluster_cutoff is None:
         parser.error("--annotate-peaks requires --cluster-cutoff")
     if args.popped_panel and not args.sv_panel:
         parser.error("--popped-panel requires --sv-panel with the local BCF cache directory")
-    if args.popped_panel and args.cluster_cutoff is None and not (args.redecode_4500 or args.plot_completed or args.replot_sv or args.pli_only or args.replot_5pct):
+    if args.popped_panel and args.cluster_cutoff is None and not (args.redecode_4500 or args.plot_completed or args.replot_sv or args.pli_only or args.replot_5pct or args.sv_af_histogram):
         parser.error("Use --redecode-4500 to prepare popped decodes or select a cached plotting mode")
     cloud = args.source.startswith("gs://")
     args.project_args = ["--billing-project", args.billing_project] if args.billing_project else []

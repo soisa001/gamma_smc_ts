@@ -25,6 +25,8 @@ PURPLE = "#5e3c82"
 
 
 def region_center(rows, grid):
+    if "member_rank" in rows:
+        rows = rows.loc[rows.member_rank.eq(rows.member_rank.min())]
     if "position_0based" in rows:
         return int(rows.position_0based.iloc[0]), "ranked TMRCA window"
     # A pLI rank belongs to a gene. Search only its intersections with candidate SVs.
@@ -96,8 +98,8 @@ def draw_region(path, pop, title, chrom, center, grid, genes, exons, percentile)
     plt.close(fig)
 
 
-def regional_plots(dest, pop):
-    source = dest / "observed_sv/mask_filtered"
+def regional_plots(dest, pop, *, source=None):
+    source = source or dest / "observed_sv/mask_filtered"
     out = source / "regional_plots"
     out.mkdir(exist_ok=True)
     grid_path = dest / "tmrca_4500.tsv.gz"
@@ -134,6 +136,8 @@ def regional_plots(dest, pop):
                     title = f"{side} pLI #{rank}   {row.gene_name} (pLI {row.gene_pli:.3g})"
                 else:
                     title = f"TMRCA #{rank}   chr{chrom}:{center+1:,} ({row.frac_recent_4500:.2%})"
+                if "n_members" in rows and row.n_members > 1:
+                    title += f"   ({row.n_members} ranked {'genes' if 'gene_name' in rows else 'windows'})"
                 stem = f"{Path(name).stem}.rank{rank:02d}"
                 draw_region(tmp/stem, pop, title, chrom, center, curve, genes.loc[genes.chrom == f"chr{chrom}"],
                             exons.loc[exons.chrom == f"chr{chrom}"], percentile)

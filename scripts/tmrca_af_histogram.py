@@ -41,10 +41,10 @@ def summarize(totals):
                          "count_0.48_to_0.50","count_0.50_to_0.52","count_0.52_to_0.54","local_peak"]))
 
 
-def write_report(tmp, bins, stats, pop, chroms):
+def write_report(tmp, bins, stats, pop, chroms, panel):
     bins.to_csv(tmp/"bins.tsv", sep="\t", index=False, na_rep="NA")
     stats.to_csv(tmp/"half_frequency.tsv", sep="\t", index=False, na_rep="NA")
-    lines = [f"{pop}, merged panel, chromosomes {','.join(map(str, chroms))}.",
+    lines = [f"{pop}, {panel} panel, chromosomes {','.join(map(str, chroms))}.",
              "A local peak means [0.50, 0.52) exceeds each adjacent 0.02-wide bin.",
              "Alleles count once each. Windows require finite TMRCA and a positive maximum AF."]
     for row in stats.itertuples(index=False):
@@ -79,7 +79,7 @@ def write_report(tmp, bins, stats, pop, chroms):
         axes[1,col].set_xlabel("SV ALT allele frequency" if unit == "alleles" else "Highest overlapping SV ALT frequency")
     for ax in axes[:,0]:
         ax.set_ylabel("Observations per bin (%)")
-    fig.suptitle(f"{pop}   |   Merged SV allele frequencies", fontsize=22)
+    fig.suptitle(f"{pop}   |   {panel.capitalize()} SV allele frequencies", fontsize=22)
     fig.legend(*axes[0,0].get_legend_handles_labels(), loc="outside upper center", ncol=2, frameon=False,
                bbox_to_anchor=(.5, .965))
     # Reserve a band for the shared legend below the title.
@@ -92,16 +92,19 @@ def run_population(args, root, dest, pop):
     run = json.loads((dest/"plot_manifest.json").read_text())
     records = run["inputs"]["chromosomes"]
     chroms = sorted(map(int, records))
-    if ("unified_inputs" not in run["inputs"] or af["inputs"]["population"] != pop or
+    popped = getattr(args, "popped_panel", False)
+    panel = "original popped" if popped else "merged"
+    if (("popped_inputs" if popped else "unified_inputs") not in run["inputs"] or
+            ("panel_source" in af["inputs"]) != popped or af["inputs"]["population"] != pop or
             run["outputs"]["tmrca_4500.tsv.gz"] != af["inputs"]["tmrca_sha256"]):
-        raise ValueError(f"{dest}: merged panel, population or TMRCA receipt mismatch")
+        raise ValueError(f"{dest}: {panel} panel, population or TMRCA receipt mismatch")
     out = dest/"observed_sv"/"af_histogram"
     out.mkdir(parents=True, exist_ok=True)
-    prior = dest/"observed_sv"/"mask_filtered"/"manifest.json"
+    prior = (dest if popped else dest/"observed_sv")/"mask_filtered"/"manifest.json"
     prior_inputs = json.loads(prior.read_text())["inputs"] if prior.exists() else {}
-    tracks = prior_inputs.get("masks", [])
+    tracks = prior_inputs.get("tracks" if popped else "masks", [])
     if (args.hardmask_bed or args.giab_repeat_bed or len(tracks) != 2 or
-            prior_inputs.get("af_run") != af["inputs"]):
+            prior_inputs.get("sv_run" if popped else "af_run") != af["inputs"]):
         paths = mask_files(args)
         tracks = [{"path": str(p), "sha256": digest(p)} for p in paths]
     inputs = dict(schema=1, population=pop, chromosomes=chroms, af=af["inputs"], grid=af["outputs"][GRID],
@@ -142,7 +145,7 @@ def run_population(args, root, dest, pop):
     def chromosome(item):
         chrom, group = item
         path, sha = shards[f"chr{chrom}.sv_af.tsv.gz"]
-        if not path.exists():
+        if not path.exists() and not popped:
             path = root/"unified_sv_af"/path.name
         if digest(path) != sha:
             raise ValueError(f"{path}: AF checksum mismatch")
@@ -160,7 +163,7 @@ def run_population(args, root, dest, pop):
     bins, stats = summarize(totals)
     with tempfile.TemporaryDirectory(dir=out) as folder:
         tmp = Path(folder)
-        write_report(tmp, bins, stats, pop, chroms)
+        write_report(tmp, bins, stats, pop, chroms, panel)
         (tmp/manifest.name).write_text(json.dumps(dict(inputs=inputs, threads=args.threads,
             outputs={name: digest(tmp/name) for name in OUTPUTS}), indent=2))
         for name in [*OUTPUTS, manifest.name]:
@@ -175,7 +178,7 @@ def run_histograms(args):
             if (dest/"sv_plot_manifest.json").is_file():
                 break
         else:
-            raise FileNotFoundError(f"No merged {pop} SV plot cache under {args.output}")
+            raise FileNotFoundError(f"No {pop} SV plot cache under {args.output}")
         with plot_lock(root):
             out = run_population(args, root, dest, pop)
         print(f"{pop} histogram and comparison report: {out}")

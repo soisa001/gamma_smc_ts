@@ -48,9 +48,22 @@ else
     output="$HOME/gamma_smc_plots/tmrca_lt4500_10kb_10k_pairs_popped"
     panel=(--popped-panel --sv-panel "${POPPED_ROOT:-$HOME/panel_popped_vcf}")
 fi
-exec "$uv_bin" run --frozen --python 3.11 --with pysam==0.24.1 \
+runner=("$uv_bin" run --frozen --python 3.11 --with pysam==0.24.1 \
     --with google-crc32c==1.8.0 --with isal==1.9.1 \
     python scripts/plot_workbench_tmrca_4500.py \
     --source gs://rw-migration-aou-rw-fa99430f/gamma_smc/results_10k \
     --output "$output" \
-    "${panel[@]}" --redecode-4500 --mask-filtered --threads 4 "$@"
+    "${panel[@]}" --redecode-4500 --mask-filtered --threads 4)
+if [[ ${1:-} == --popped-eur-all ]]; then
+    shift
+    merged="${MERGED_RESULTS:-$HOME/gamma_smc_plots/tmrca_lt4500_10kb_10k_pairs_truvari}"
+    printf 'Preparing EUR TMRCA and popped SV results. Merged decode cache: %s\n' "$merged"
+    "${runner[@]}" --populations EUR --reuse-merged-decodes "$merged" "$@"
+    printf 'Preparing EUR masked and unmasked AF histograms.\n'
+    "${runner[@]}" --populations EUR --sv-af-histogram "$@"
+    printf 'Annotating EUR TMRCA clusters above 1.2%%.\n'
+    "${runner[@]}" --populations EUR --cluster-cutoff .012 --annotate-peaks "$@"
+    printf 'EUR results: %s/EUR\n' "$output"
+else
+    exec "${runner[@]}" "$@"
+fi

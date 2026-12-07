@@ -38,3 +38,28 @@ def test_top_100_distinct_windows_and_genes_report_all_observed_overlaps(tmp_pat
     assert "uncarried" not in set(windows.panel_key)
     candidates.write_candidates(tmp_path, "EUR", genic.iloc[:0], genes, [hits.iloc[:0]])
     assert all(pd.read_csv(tmp_path / n, sep="\t").empty for n in candidates.FILES)
+    # Four consecutive lower-score windows collapse into one locus. The remaining
+    # isolated windows force the search past 100 members to fill 100 distinct ranks.
+    shift = np.maximum(np.arange(n)-3, 0)*10_000
+    for col in ["position_0based", "window_start_0based", "window_end_exclusive"]:
+        grid[col] += shift
+    for frame in (sv, genic, genes):
+        delta = shift[frame.start.to_numpy() // 10_000]
+        frame["start"] += delta
+        frame["end"] += delta
+    hits = candidates.window_hits(grid, sv, "EUR", distinct=True)
+    result = candidates.candidate_tables("EUR", genic, genes, [hits], distinct=True)
+    assert all(table["rank"].nunique() == 100 for table in result.values())
+    window_table = result[candidates.FILES[2]]
+    assert window_table.member_rank.nunique() == 103
+    assert window_table.loc[window_table.n_members == 4, "position_0based"].nunique() == 4
+
+
+def test_rank_100_loci_extends_past_first_100_and_merges_bridges():
+    spans = [(1, 0, 10), (1, 20, 30), (1, 10, 20), (1, 1, 2), (2, 0, 10)]
+    spans.extend((1, x, x+2) for x in range(40, 1200, 10))
+    frame = pd.DataFrame(spans, columns=["chromosome","region_start_0based","region_end_0based_exclusive"])
+    ranked = candidates.rank_regions(frame, True)
+    assert ranked["rank"].nunique() == 100 and len(ranked) == 103
+    assert ranked["rank"].iloc[:5].tolist() == [1,1,1,1,2]
+    assert tuple(ranked.iloc[0][["locus_start_0based","locus_end_0based_exclusive","n_members"]]) == (0,30,4)
