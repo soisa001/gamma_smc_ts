@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 import sys
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -79,12 +80,19 @@ def test_plot_completed_uses_population_specific_receipts(tmp_path, monkeypatch)
         for chrom in args.chromosomes:
             path = cache / f"chr{chrom}.sv_af.tsv.gz"
             frame = pd.DataFrame(dict(chrom=[chrom], start=[50], end=[9000], panel_key=["sv1"]))
+            if chrom == 1:
+                frame.loc[1] = [chrom, 399, 400, "unmasked"]
             for p in pops:
-                frame["af_" + p.lower()] = 0.3
+                frame["af_" + p.lower()] = [.8, .3] if chrom == 1 else [.8]
             frame.to_csv(path, sep="\t", index=False)
             result.append((path, plotter.digest(path)))
         return result
 
+    import tmrca_sv_pli as pli
+    reference = tmp_path / "genes.tsv"
+    reference.write_text("chrom\tstart\tend\tgene_id\tgene_name\tpLI\n"
+                         "1\t0\t10000\tg1\tA\t0.9\n22\t0\t10000\tg2\tB\t0.1\n")
+    monkeypatch.setattr(pli, "REFERENCE", reference)
     monkeypatch.setattr(panel, "panel_shards", make_shards)
     monkeypatch.setattr(sys, "argv", ["plot", "--source", source, "--output", str(tmp_path),
                                      "--plot-completed", "--sv-panel", str(merged)])
@@ -101,6 +109,49 @@ def test_plot_completed_uses_population_specific_receipts(tmp_path, monkeypatch)
                 assert (dest / pop / f"{name}.{ext}").stat().st_size > 0
     assert pending.read_text() == "in progress"
     assert not (tmp_path / "AFR").exists()
+    import tmrca_cached_views as views
+    hard, repeats = tmp_path / "hard.bed", tmp_path / "repeats.bed"
+    hard.write_text("chr1\t400\t401\n")
+    repeats.write_text("22\t700\t701\n")
+    options = ["plot", "--source", source, "--output", str(tmp_path), "--replot-sv",
+               "--hardmask-bed", str(hard), "--giab-repeat-bed", str(repeats)]
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, "argv", options)
+        # Simulate a pre-axis-change cache. Migration must use the saved tables.
+        for name in views.VIEWS:
+            path = dest / "AFR" / name
+            saved = json.loads(path.read_text())
+            saved.pop("plot_layout")
+            path.write_text(json.dumps(saved))
+        plotter.main()
+        filtered = dest / "AFR/mask_filtered"
+        frame = pd.read_csv(filtered / "tmrca_4500_by_sv_af.tsv.gz", sep="\t")
+        assert frame.loc[frame.chromosome.eq(1), "max_sv_panel_key"].dropna().tolist() == ["unmasked"]
+        assert frame.loc[frame.chromosome.eq(22), "sv_status"].eq("no_overlap").all()
+        saved = json.loads((filtered / "manifest.json").read_text())
+        assert (saved["genic_svs"], saved["retained_genic_svs"]) == (3, 1)
+        assert len(saved["outputs"]) == 7
+        assert all(plotter.digest(filtered / n) == h for n, h in saved["outputs"].items())
+        patch.setattr(views, "mask_index", lambda *a: pytest.fail("mask cache miss"))
+        patch.setattr(views, "read_sv_table", lambda *a: pytest.fail("allele cache miss"))
+        plotter.main()
     (root / "AFR/chromosomes/chr22.gamma_smc.tsv").write_text("corrupt")
     with pytest.raises(ValueError, match="checksum differs"):
         plotter.main()
+
+
+
+def test_heatmaps_have_sv_on_x_and_tmrca_on_y(tmp_path, monkeypatch):
+    from tmrca_sv_frequency import heatmap
+    from matplotlib.figure import Figure
+
+    def check(fig, *args, **kwargs):
+        zoom, full = fig.axes[:2]
+        assert zoom.get_xlim() == full.get_xlim() == (0, 1)
+        assert zoom.get_ylim() == (0, .05) and full.get_ylim() == (0, 1)
+        assert "TMRCA" in zoom.get_ylabel()
+        assert "frequency" in fig._supxlabel.get_text()
+        bins = np.asarray(zoom.collections[0].get_array().filled(0)).reshape(20, 50)
+        assert bins[-1, 40] == 1 and bins.sum() == 1
+    monkeypatch.setattr(Figure, "savefig", check)
+    heatmap(pd.DataFrame({"max_sv_af": [.81, .4], "frac_recent_4500": [.05, .12]}), "EUR", tmp_path)

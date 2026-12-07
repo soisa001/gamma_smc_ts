@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import tempfile
 from collections import defaultdict
+from contextlib import contextmanager, nullcontext
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from pathlib import Path
 
@@ -122,7 +123,7 @@ def plot(table, pop, dest, *, ymax=None):
     ax.set(xlabel="Chromosome", ylabel="Fraction of valid pairs",
            title=f"{pop}   |   Pairwise TMRCA < 4,500 years")
     ax.set_xlim(-offset * .005 / 1e6, offset * 1.005 / 1e6)
-    ax.set_ylim(0, ymax if ymax is not None else max(1 / TARGET, table.frac_recent_4500.max() * 1.05))
+    ax.set_ylim(0, 1 if ymax is None else ymax)
     if ymax is not None:
         ax.yaxis.set_major_formatter(mpl.ticker.PercentFormatter(1, decimals=0))
     ax.spines[["right", "top"]].set_visible(False)
@@ -217,6 +218,9 @@ def population(pop, args):
                 old = {}
             if old.get("inputs") == signature and all((dest / n).is_file() and
                     digest(dest / n) == old.get("outputs", {}).get(n) for n in names):
+                if old.get("plot_layout") != 2:
+                    from tmrca_cached_views import refresh_views
+                    refresh_views(dest, pop, manifest.name)
                 logging.info("%s: verified cached table and figures", pop)
                 return
         pattern = r"chr[0-9]+\.gamma_smc\.tsv"
@@ -233,7 +237,7 @@ def population(pop, args):
         table.to_csv(tmp / names[0], sep="\t", index=False, na_rep="NA")
         plot(table, pop, tmp)
         hashes = {n: digest(tmp / n) for n in names}
-        (tmp / manifest.name).write_text(json.dumps({"inputs": signature, "outputs": hashes,
+        (tmp / manifest.name).write_text(json.dumps({"plot_layout": 2, "inputs": signature, "outputs": hashes,
             "threads": args.threads, "output_dir": str(dest.resolve()),
             "missing_fractions": int(table.frac_recent_4500.isna().sum())}, indent=2))
         for name in (*names, manifest.name):
@@ -275,9 +279,15 @@ def snapshot_chromosome(task):
             path.replace(folder / path.name)
 
 
-def plot_completed(args, root):
+@contextmanager
+def plot_lock(root, *, blocking=True):
     import fcntl
+    with (root / ".plot.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
 
+
+def plot_completed(args, root):
     pops = args.populations or POPS
     coverage = defaultdict(list)
     by_populations = defaultdict(list)
@@ -294,8 +304,7 @@ def plot_completed(args, root):
             by_populations[tuple(ready)].append(chrom)
     if not tasks:
         raise ValueError(f"No completed 4,500-year replay receipts under {root} for {', '.join(pops)}")
-    with (args.output / ".plot.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with plot_lock(args.output, blocking=False):
         logging.info("Partial plot inputs=%s panel=%s output=%s threads=%d coverage=%s",
                      root, args.sv_panel, args.output, args.threads, dict(coverage))
         with ThreadPoolExecutor(max_workers=args.threads) as pool:
@@ -335,8 +344,13 @@ def main():
     parser.add_argument("--populations", choices=POPS, nargs="+")
     parser.add_argument("--sv-panel", type=Path, help="Completed unified popped + lenient Truvari panel root")
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--replot-sv", action="store_true",
+                      help="Update full and mask-filtered SV plots from cached final and partial population tables")
+    parser.add_argument("--mask-filtered", action="store_true", help="Also generate mask-filtered SV plots")
+    parser.add_argument("--hardmask-bed", type=Path, help="Local GRCh38 exclusion BED, optionally gzip compressed")
+    parser.add_argument("--giab-repeat-bed", type=Path, help="Local GIAB GRCh38 tandem repeat/homopolymer BED")
     mode.add_argument("--replot-5pct", action="store_true",
-                      help="Draw 0–5%% Manhattan views from cached final and partial plot tables")
+                      help="Draw 0ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Å“5%% Manhattan views from cached final and partial plot tables")
     mode.add_argument("--pli-only", action="store_true", help="Add gene pLI using completed local SV/TMRCA tables")
     mode.add_argument("--plot-completed", action="store_true",
                       help="Plot completed local replays by population under OUTPUT/partial_plots")
@@ -355,15 +369,23 @@ def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
                         handlers=[logging.FileHandler(args.output / "run.log"), logging.StreamHandler()])
     logging.getLogger("fontTools").setLevel(logging.WARNING)
+    if args.replot_sv:
+        from tmrca_cached_views import comparison_plots
+        comparison_plots(args, [args.output, args.output / "partial_plots"])
+        return
     if args.replot_5pct:
         replot_cached(args)
         return
     if args.plot_completed:
         plot_completed(args, replay_root)
+        if args.mask_filtered and args.sv_panel:
+            from tmrca_cached_views import comparison_plots
+            comparison_plots(args, [args.output])
         return
     if args.pli_only:
         from tmrca_sv_pli import write_pli
-        write_pli(args.output, args.populations, args.threads, digest)
+        with plot_lock(args.output):
+            write_pli(args.output, args.populations, args.threads, digest)
         return
     pops = args.populations
     if not pops and cloud:
@@ -390,14 +412,18 @@ def main():
     logging.info("source=%s output=%s populations=%s chromosomes=%s threads=%d "
                  "pairs=%d step_bp=%d threshold_years=%d seed=%d", args.source,
                  args.output.resolve(), pops, args.chromosomes, args.threads, TARGET, STEP, YEARS, SEED)
-    for pop in pops:
-        population(pop, args)
-    if args.sv_panel:
-        from tmrca_sv_frequency import write_sv_plots
-        from tmrca_truvari_panel import panel_shards
-        write_sv_plots(pops, args, digest, panel_shards(pops, args, sync))
-        from tmrca_sv_pli import write_pli
-        write_pli(args.output, pops, args.threads, digest)
+    with plot_lock(args.output) if args.sv_panel else nullcontext():
+        for pop in pops:
+            population(pop, args)
+        if args.sv_panel:
+            from tmrca_sv_frequency import write_sv_plots
+            from tmrca_truvari_panel import panel_shards
+            write_sv_plots(pops, args, digest, panel_shards(pops, args, sync))
+            from tmrca_sv_pli import write_pli
+            write_pli(args.output, pops, args.threads, digest)
+    if args.mask_filtered and args.sv_panel:
+        from tmrca_cached_views import comparison_plots
+        comparison_plots(args, [args.output])
 
 
 if __name__ == "__main__":

@@ -81,6 +81,11 @@ def local_tmrca(alleles, grid):
     return bp, np.clip(mean, 0, 1)
 
 
+def pli_heatmap(table, pop, dest):
+    heatmap(table, pop, dest, x="sv_pli", xlabel="Highest overlapping gene pLI",
+            title="Genic SVs and recent coalescence", unit="Genic SV alleles", stem="sv_pli_vs_tmrca_4500")
+
+
 def write_population(pop, annotations, tmrca, dest, signature, digest, threads):
     af = "af_" + pop.lower()
     present = annotations.loc[annotations[af] > 0]
@@ -110,10 +115,9 @@ def write_population(pop, annotations, tmrca, dest, signature, digest, threads):
         tmp = Path(temporary)
         genic.to_csv(tmp/OUTPUTS[0], sep="\t", index=False, na_rep="NA")
         pd.DataFrame([stats]).to_csv(tmp/OUTPUTS[1], sep="\t", index=False, na_rep="NA")
-        heatmap(paired, pop, tmp, y="sv_pli", ylabel="Highest overlapping gene pLI",
-                title="Genic SVs and recent coalescence", unit="Genic SV alleles", stem="sv_pli_vs_tmrca_4500")
+        pli_heatmap(paired, pop, tmp)
         manifest = "sv_pli_manifest.json"
-        (tmp/manifest).write_text(json.dumps({"inputs": signature, "threads": threads,
+        (tmp/manifest).write_text(json.dumps({"plot_layout": 2, "inputs": signature, "threads": threads,
             "outputs": {name: digest(tmp/name) for name in OUTPUTS}}, indent=2))
         for name in (*OUTPUTS, manifest):
             (tmp/name).replace(dest/name)
@@ -157,6 +161,9 @@ def write_pli(output, pops, threads, digest):
             old = {}
         if old.get("inputs") == signature and all((dest/n).is_file() and
                 digest(dest/n) == old.get("outputs", {}).get(n) for n in OUTPUTS):
+            if old.get("plot_layout") != 2:
+                from tmrca_cached_views import refresh_views
+                refresh_views(dest, pop, "sv_pli_manifest.json")
             logging.info("%s: verified cached pLI results", pop)
             continue
         batches[tuple(shards)].append((pop, signature))
