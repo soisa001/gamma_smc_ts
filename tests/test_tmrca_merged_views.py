@@ -96,6 +96,12 @@ def test_cached_merged_eur_both_masks_and_regional_plots(tmp_path, monkeypatch):
     def unexpected(*a,**kw):
         pytest.fail("re-read source or rendered on a cache hit")
     monkeypatch.setattr(merged, "candidate_details", unexpected)
+    for out in (observed/"no_mask", masked):
+        previous = read_manifest(out)
+        previous["inputs"]["plot_layout"] = 3
+        (out/"manifest.json").write_text(json.dumps(previous))
+    views.comparison_plots(args,[root])
+    assert read_manifest(masked)["inputs"]["plot_layout"] == merged.AF_PLOT_LAYOUT
     monkeypatch.setattr(merged, "read_sv_table", unexpected)
     monkeypatch.setattr(merged, "manhattan", unexpected)
     views.comparison_plots(args,[root])

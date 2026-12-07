@@ -83,7 +83,8 @@ def local_tmrca(alleles, grid):
 
 def pli_heatmap(table, pop, dest):
     heatmap(table, pop, dest, x="sv_pli", xlabel="Highest overlapping gene pLI",
-            title="Genic SVs and recent coalescence", unit="Genic SV alleles", stem="sv_pli_vs_tmrca_4500")
+            title="Genic SVs and recent coalescence", unit="Genic SV alleles", stem="sv_pli_vs_tmrca_4500",
+            cmap="viridis")
 
 
 def write_population(pop, annotations, tmrca, dest, signature, digest, threads):

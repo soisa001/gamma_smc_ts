@@ -13,9 +13,9 @@ import pysam
 from build_unified_sv_panel import info_dict, profile
 from gamma_smc_aou.workbench import read_sample_list
 from plot_workbench_tmrca_4500 import digest
-from tmrca_cached_views import outside_mask, valid_outputs
+from tmrca_cached_views import outside_mask, refresh_af_style, valid_outputs
 from tmrca_sv_candidates import FILES, WINDOW_ORDER, candidate_tables, window_hits
-from tmrca_sv_frequency import annotate_chromosome, heatmap, manhattan, read_sv_table
+from tmrca_sv_frequency import AF_PLOT_LAYOUT, annotate_chromosome, heatmap, manhattan, read_sv_table
 import tmrca_sv_pli as pli_plots
 
 FIGURES = [f"{stem}.{ext}" for stem in ("tmrca_4500_by_sv_af", "tmrca_4500_by_sv_af_ymax5pct",
@@ -118,31 +118,33 @@ def merged_views(root, pop, af, pli, tracks, get_index, args):
         inputs = dict(schema=1, af_run=af["inputs"], joined=af["outputs"]["tmrca_4500_by_sv_af.tsv.gz"],
                       genic=pli["outputs"]["genic_sv_pli.tsv.gz"], reference=pli["inputs"]["reference_sha256"],
                       population=pop, population_af=">0", masks=tracks if mode == "mask_filtered" else [],
-                      top_n=100 if mode == "mask_filtered" else None, plot_layout=3)
+                      top_n=100 if mode == "mask_filtered" else None, plot_layout=AF_PLOT_LAYOUT)
         try:
             saved = json.loads((out / "manifest.json").read_text())
         except (FileNotFoundError, ValueError):
             saved = {}
-        if saved.get("inputs") == inputs and valid_outputs(out, saved.get("outputs", {}), names):
-            logging.info("%s: verified %s", pop, out)
+        previous = saved.get("inputs", {})
+        if (previous.get("plot_layout") in (3, AF_PLOT_LAYOUT) and
+                {**previous, "plot_layout": AF_PLOT_LAYOUT} == inputs and valid_outputs(out, saved.get("outputs", {}), names)):
+            if previous["plot_layout"] == AF_PLOT_LAYOUT:
+                logging.info("%s: verified %s", pop, out)
+                continue
+            pending[mode] = out, names, inputs, saved
         else:
-            pending[mode] = out, names, inputs
+            pending[mode] = out, names, inputs, None
     if not pending:
         return
-    genic = pd.read_csv(dest / "genic_sv_pli.tsv.gz", sep="\t")
-    genic = genic.loc[genic.sv_af > 0]
+    genic = None
+    if any(saved is None for _, _, _, saved in pending.values()):
+        genic = pd.read_csv(dest / "genic_sv_pli.tsv.gz", sep="\t")
+        genic = genic.loc[genic.sv_af > 0]
     base = pd.read_csv(dest / "tmrca_4500_by_sv_af.tsv.gz", sep="\t")
     base["max_sv_af"] = base.max_sv_af.where(base.max_sv_af > 0)
-    for mode, (out, names, inputs) in pending.items():
+    for mode, (out, names, inputs, saved) in pending.items():
         grid, genes_in_view = base, genic
         label = f"{pop} (unmasked observed SVs)"
         if mode == "mask_filtered":
             label = f"{pop} (mask-filtered SVs)"
-            index = get_index()
-            keep = np.zeros(len(genic), dtype=bool)
-            for chrom, group in genic.groupby("chrom"):
-                keep[genic.index.get_indexer(group.index)] = outside_mask(group, chrom, index)
-            genes_in_view = genic.loc[keep]
             grid_path = dest / "mask_filtered" / "tmrca_4500_by_sv_af.tsv.gz"
             try:
                 prior = json.loads((grid_path.parent / "manifest.json").read_text())
@@ -155,9 +157,13 @@ def merged_views(root, pop, af, pli, tracks, get_index, args):
             if cached:
                 grid = pd.read_csv(grid_path, sep="\t")
                 grid["max_sv_af"] = grid.max_sv_af.where(grid.max_sv_af > 0)
+                if saved is not None:
+                    refresh_af_style(out, grid, label, inputs, saved, missing_label=f"No observed {pop} SV")
+                    continue
                 ranked = grid.loc[grid.max_sv_af.notna() & np.isfinite(grid.frac_recent_4500)].sort_values(
                     WINDOW_ORDER, ascending=[False, True, True]).head(100)
             shards = {Path(p).name: (Path(p), h) for p, h in af["inputs"]["sv_shards"].items()}
+            index = get_index()
 
             def chromosome(item):
                 chrom, group = item
@@ -172,12 +178,20 @@ def merged_views(root, pop, af, pli, tracks, get_index, args):
                 column = "af_" + pop.lower()
                 kept = alleles.loc[(alleles[column] > 0) & outside_mask(alleles, chrom, index)]
                 frame = group if cached else annotate_chromosome(group, kept, column, chromosome_present=True)
-                return frame, window_hits(frame, kept, pop)
+                return frame, window_hits(frame, kept, pop) if saved is None else None
 
             with ThreadPoolExecutor(max_workers=args.threads) as pool:
                 chunks = list(pool.map(chromosome, (ranked if cached else base).groupby("chromosome")))
             if not cached:
                 grid = pd.concat([frame for frame, _ in chunks], ignore_index=True)
+        if saved is not None:
+            refresh_af_style(out, grid, label, inputs, saved, missing_label=f"No observed {pop} SV")
+            continue
+        if mode == "mask_filtered":
+            keep = np.zeros(len(genic), dtype=bool)
+            for chrom, group in genic.groupby("chrom"):
+                keep[genic.index.get_indexer(group.index)] = outside_mask(group, chrom, index)
+            genes_in_view = genic.loc[keep]
             hits = [hit for _, hit in chunks]
             if not hits:
                 empty = pd.DataFrame(columns=["chrom", "start", "end", "panel_key", "af_"+pop.lower()])

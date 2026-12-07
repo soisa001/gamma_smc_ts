@@ -32,7 +32,9 @@ def test_cached_replot_caps_view_and_preserves_peaks(tmp_path, monkeypatch):
         cutoff, = [line for line in ax.lines if line.get_linestyle() == "--"]
         assert cutoff.get_color() == "#c62828"
         np.testing.assert_allclose(cutoff.get_ydata(), [.2576, .2576])
-        assert ax.collections[-1].get_offsets()[0, 1] == .26
+        if "by_sv_af" in Path(path).stem:
+            assert ax.collections[0].get_zorder() > cutoff.get_zorder()
+        assert max(group.get_offsets()[:, 1].max() for group in ax.collections) == .26
         Path(path).write_bytes(b"verified")
 
     monkeypatch.setattr(Figure, "savefig", check_figure)
@@ -145,7 +147,7 @@ def test_plot_completed_uses_population_specific_receipts(tmp_path, monkeypatch)
 
 
 def test_heatmaps_have_sv_on_x_and_tmrca_on_y(tmp_path, monkeypatch):
-    from tmrca_sv_frequency import heatmap
+    from tmrca_sv_frequency import AF_COLORS, heatmap
     from matplotlib.figure import Figure
 
     def check(fig, *args, **kwargs):
@@ -154,7 +156,25 @@ def test_heatmaps_have_sv_on_x_and_tmrca_on_y(tmp_path, monkeypatch):
         assert zoom.get_ylim() == (0, .05) and full.get_ylim() == (0, 1)
         assert "TMRCA" in zoom.get_ylabel()
         assert "frequency" in fig._supxlabel.get_text()
+        assert all(ax.collections[0].cmap is AF_COLORS for ax in (zoom, full))
         bins = np.asarray(zoom.collections[0].get_array().filled(0)).reshape(20, 50)
         assert bins[-1, 40] == 1 and bins.sum() == 1
     monkeypatch.setattr(Figure, "savefig", check)
     heatmap(pd.DataFrame({"max_sv_af": [.81, .4], "frac_recent_4500": [.05, .12]}), "EUR", tmp_path)
+
+
+def test_manhattan_paints_global_af_order(tmp_path, monkeypatch):
+    import tmrca_sv_frequency as sv
+
+    def capture(fig, ax, *args):
+        points, = ax.collections
+        expected = [sv.mpl.colors.to_rgba(sv.UNMEASURED), *sv.AF_COLORS([.05, .6, 1.])]
+        np.testing.assert_allclose(points.get_facecolors(), expected)
+        np.testing.assert_array_equal(points.get_offsets()[:, 0], [0, 30000, 20000, 10000])
+        assert [tick.get_text() for tick in ax.get_xticklabels()] == ["1", "2"]
+        sv.plt.close(fig)
+
+    monkeypatch.setattr(sv, "save_manhattan", capture)
+    data = pd.DataFrame(dict(chromosome=[2,1,2,1], position_0based=[10000,10000,0,0],
+                             max_sv_af=[.05,1.,.6,np.nan], frac_recent_4500=[.01]*4))
+    sv.manhattan(data, "EUR", tmp_path)

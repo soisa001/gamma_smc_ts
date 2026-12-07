@@ -13,7 +13,7 @@ import numpy as np
 import pandas as pd
 
 from plot_workbench_tmrca_4500 import POPS, digest, plot, plot_lock
-from tmrca_sv_frequency import annotate_chromosome, heatmap, manhattan, mpl, read_sv_table
+from tmrca_sv_frequency import AF_PLOT_LAYOUT, annotate_chromosome, heatmap, manhattan, mpl, read_sv_table
 import tmrca_sv_pli as pli_plots
 from tmrca_sv_pli import pli_heatmap
 import tmrca_sv_candidates as candidates
@@ -34,6 +34,20 @@ def valid_outputs(dest, hashes, names):
     return all((dest / n).is_file() and digest(dest / n) == hashes.get(n) for n in names)
 
 
+def refresh_af_style(dest, grid, label, inputs, saved, **manhattan_options):
+    with tempfile.TemporaryDirectory(dir=dest) as directory:
+        tmp = Path(directory)
+        manhattan(grid, label, tmp, **manhattan_options)
+        heatmap(grid, label, tmp)
+        names = [f"{stem}.{ext}" for stem in VIEWS["sv_plot_manifest.json"][2] for ext in ("png", "pdf")]
+        saved["inputs"] = inputs
+        saved["outputs"].update({n: digest(tmp/n) for n in names})
+        (tmp/"manifest.json").write_text(json.dumps(saved, indent=2))
+        for name in [*names, "manifest.json"]:
+            (tmp/name).replace(dest/name)
+    logging.info("%s: updated SV AF figures in %s", label, dest)
+
+
 def refresh_views(dest, pop, manifest_name):
     manifest = dest / manifest_name
     saved = json.loads(manifest.read_text())
@@ -41,7 +55,7 @@ def refresh_views(dest, pop, manifest_name):
     if digest(dest / table) != saved["outputs"][table]:
         raise ValueError(f"{dest / table}: cached table checksum mismatch")
     names = [f"{stem}.{ext}" for stem in stems for ext in ("png", "pdf")]
-    layout = 2 if manifest_name == "sv_pli_manifest.json" else 3
+    layout = {"sv_pli_manifest.json": 2, "sv_plot_manifest.json": AF_PLOT_LAYOUT, "plot_manifest.json": 3}[manifest_name]
     if saved.get("plot_layout") == layout and valid_outputs(dest, saved["outputs"], names):
         return saved
     if manifest_name == "sv_pli_manifest.json":
@@ -145,7 +159,7 @@ def filtered_plots(root, jobs, tracks, get_index, threads):
         dest = root / pop
         output = dest / "mask_filtered"
         output.mkdir(exist_ok=True)
-        inputs = {"schema": 1, "plot_layout": 3, "tracks": tracks, "exclude": "any BED overlap with cached SV span",
+        inputs = {"schema": 1, "plot_layout": AF_PLOT_LAYOUT, "tracks": tracks, "exclude": "any BED overlap with cached SV span",
                   "sv_run": af["inputs"], "genic_sv_pli_sha256": pli["outputs"]["genic_sv_pli.tsv.gz"],
                   "x_bin_width": .02, "tmrca_bin_width": .0025, "tmrca_zoom": .05, "manhattan_ymax": 1}
         manifest = output / "manifest.json"
@@ -160,8 +174,13 @@ def filtered_plots(root, jobs, tracks, get_index, threads):
                 old = json.loads(manifest.read_text())
             except ValueError:
                 old = {}
-            if old.get("inputs") == inputs and valid_outputs(output, old.get("outputs", {}), names):
-                logging.info("%s: verified cached filtered plots in %s", pop, output)
+            previous = old.get("inputs", {})
+            if (previous.get("plot_layout") in (3, AF_PLOT_LAYOUT) and
+                    {**previous, "plot_layout": AF_PLOT_LAYOUT} == inputs and valid_outputs(output, old.get("outputs", {}), names)):
+                if previous["plot_layout"] != AF_PLOT_LAYOUT:
+                    refresh_af_style(output, pd.read_csv(output/names[0], sep="\t"), f"{pop} (mask-filtered SVs)", inputs, old)
+                else:
+                    logging.info("%s: verified cached filtered plots in %s", pop, output)
                 continue
         grid = pd.read_csv(dest / "tmrca_4500.tsv.gz", sep="\t")
         shards = {Path(p).name: (Path(p), h) for p, h in af["inputs"]["sv_shards"].items()}

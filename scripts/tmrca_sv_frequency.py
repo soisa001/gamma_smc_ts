@@ -21,6 +21,7 @@ AF_COLORS = mpl.colors.LinearSegmentedColormap.from_list(
     "sv_af", ["#314695", "#40a8de", "#67bd93", "#ffe46a", "#fa913f", "#bd2427"])
 AF_SCALE = mpl.colors.Normalize(0, 1)
 UNMEASURED = "#b7b7b7"
+AF_PLOT_LAYOUT = 4
 
 
 def read_sv_table(path, populations):
@@ -120,21 +121,22 @@ def save_manhattan(fig, ax, fractions, dest, stem, ymax):
 
 def manhattan(table, pop, dest, *, ymax=None, missing_label="No measured SV frequency"):
     fig, ax = plt.subplots(figsize=(11, 6), layout="constrained")
-    offset, ticks = 0, []
-    for chrom, group in table.groupby("chromosome", sort=True):
-        pos = group.position_0based.to_numpy()
-        width = pos[-1] + STEP
+    offset, offsets, ticks = 0, {}, []
+    for chrom, last in table.groupby("chromosome", sort=True).position_0based.max().items():
+        width = last + STEP
+        offsets[chrom] = offset
         if chrom % 2 == 0:
             ax.axvspan(offset, offset + width, color="#f3f4f6", zorder=0)
-        ranked = group.sort_values("max_sv_af", na_position="first", kind="stable")
-        af = ranked.max_sv_af.to_numpy()
-        colors = AF_COLORS(AF_SCALE(af))
-        colors[~np.isfinite(af)] = mpl.colors.to_rgba(UNMEASURED)
-        ax.scatter(offset + ranked.position_0based, ranked.frac_recent_4500, c=colors,
-                   s=2, linewidths=0, rasterized=False)
         ticks.append(offset + width / 2)
         offset += width
-    ax.set_xticks(ticks, table.chromosome.unique(), rotation=90, fontsize=12)
+    # A single paint order also covers markers overlapping across chromosome boundaries.
+    ranked = table.sort_values("max_sv_af", na_position="first", kind="stable")
+    af = ranked.max_sv_af.to_numpy()
+    colors = AF_COLORS(AF_SCALE(af))
+    colors[~np.isfinite(af)] = mpl.colors.to_rgba(UNMEASURED)
+    ax.scatter(ranked.chromosome.map(offsets) + ranked.position_0based, ranked.frac_recent_4500,
+               c=colors, s=2, linewidths=0, rasterized=False, zorder=5)
+    ax.set_xticks(ticks, list(offsets), rotation=90, fontsize=12)
     ax.set(xlim=(0, offset), xlabel="Chromosome", ylabel="Fraction of valid pairs")
     fig.suptitle(f"{pop}   |   Pairwise TMRCA < 4,500 years")
     bar = fig.colorbar(mpl.cm.ScalarMappable(norm=AF_SCALE, cmap=AF_COLORS), ax=ax,
@@ -148,7 +150,7 @@ def manhattan(table, pop, dest, *, ymax=None, missing_label="No measured SV freq
 
 def heatmap(table, pop, dest, *, x="max_sv_af", xlabel="Highest overlapping SV allele frequency",
             title="SV frequency and recent coalescence", unit="10-kb windows",
-            stem="sv_af_vs_tmrca_4500"):
+            stem="sv_af_vs_tmrca_4500", cmap=AF_COLORS):
     points = table[[x, "frac_recent_4500"]].dropna()
     xedges = np.linspace(0, 1, 51)
     yedges = np.linspace(0, 1, 401)
@@ -160,7 +162,7 @@ def heatmap(table, pop, dest, *, x="max_sv_af", xlabel="Highest overlapping SV a
     for ax, edges, values, label in zip(axes, (zoom_edges, yedges), (zoom_counts, counts),
                                         ("Low TMRCA fractions", "Full range")):
         mesh = ax.pcolormesh(xedges, edges, np.ma.masked_equal(values, 0), norm=norm,
-                             cmap="viridis", rasterized=False)
+                             cmap=cmap, rasterized=False)
         ax.set(xlim=(0, 1), ylim=(0, edges[-1]), title=label)
         if points.empty:
             ax.text(.5, .5, "No observations with both values", ha="center", transform=ax.transAxes,
@@ -218,7 +220,7 @@ def write_sv_plots(pops, args, digest, shards):
             heatmap(joined, pop, tmp)
             status = joined.sv_status.value_counts().to_dict()
             (tmp / manifest.name).write_text(json.dumps({
-                "plot_layout": 3, "inputs": inputs, "outputs": {n: digest(tmp/n) for n in names},
+                "plot_layout": AF_PLOT_LAYOUT, "inputs": inputs, "outputs": {n: digest(tmp/n) for n in names},
                 "window_counts": status, "threads": args.threads,
                 "heatmap_windows": int(joined[["max_sv_af", "frac_recent_4500"]].notna().all(axis=1).sum())
             }, indent=2))
