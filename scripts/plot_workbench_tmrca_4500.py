@@ -355,6 +355,8 @@ def main():
     panels.add_argument("--popped-panel", action="store_true",
                         help="Use original popped BCFs, with --sv-panel pointing to a local BCF cache")
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--stack-manhattans", action="store_true",
+                      help="Stack six cached popped-panel populations at 5%% with and without SV colors")
     mode.add_argument("--sv-af-histogram", action="store_true",
                       help="Compare masked and unmasked SV allele and window AF distributions for the selected panel")
     mode.add_argument("--cluster-cutoff", type=float, metavar="FRACTION",
@@ -374,6 +376,8 @@ def main():
     parser.add_argument("--redecode-4500", action="store_true",
                         help="Decode the selected --sv-panel at 4,500 years using population manifests from --source")
     args = parser.parse_args()
+    if args.stack_manhattans and (not args.popped_panel or (args.populations and set(args.populations) != set(POPS))):
+        parser.error("--stack-manhattans uses the original popped panel and all six named populations")
     if args.sv_af_histogram and not (args.merged_panel or args.popped_panel):
         parser.error("--sv-af-histogram requires --merged-panel or --popped-panel")
     if args.reuse_merged_decodes and not args.popped_panel:
@@ -382,7 +386,7 @@ def main():
         parser.error("--annotate-peaks requires --cluster-cutoff")
     if args.popped_panel and not args.sv_panel:
         parser.error("--popped-panel requires --sv-panel with the local BCF cache directory")
-    if args.popped_panel and args.cluster_cutoff is None and not (args.redecode_4500 or args.plot_completed or args.replot_sv or args.pli_only or args.replot_5pct or args.sv_af_histogram):
+    if args.popped_panel and args.cluster_cutoff is None and not (args.redecode_4500 or args.plot_completed or args.replot_sv or args.pli_only or args.replot_5pct or args.sv_af_histogram or args.stack_manhattans):
         parser.error("Use --redecode-4500 to prepare popped decodes or select a cached plotting mode")
     cloud = args.source.startswith("gs://")
     args.project_args = ["--billing-project", args.billing_project] if args.billing_project else []
@@ -396,6 +400,10 @@ def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
                         handlers=[logging.FileHandler(args.output / "run.log"), logging.StreamHandler()])
     logging.getLogger("fontTools").setLevel(logging.WARNING)
+    if args.stack_manhattans:
+        from tmrca_stacked import stack_manhattans
+        stack_manhattans(args.output, args.threads)
+        return
     if args.sv_af_histogram:
         from tmrca_af_histogram import run_histograms
         run_histograms(args)
