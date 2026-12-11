@@ -23,6 +23,9 @@ def test_six_stacks_include_unannotated_and_offscale_windows(tmp_path, monkeypat
         frac[[5,6,7]] = [np.nan, .18 if i == 5 else .015, .25]
         data = pd.DataFrame(dict(chromosome=chrom, position_0based=row%5*10000,
                                  frac_recent_4500=frac, max_sv_af=np.where(row%3, row/110, np.nan)))
+        data.loc[data.chromosome.eq(2), "position_0based"] += 135440000
+        data["n_recent_4500"] = np.round(frac * 10000)
+        data["n_pairs_valid"] = 10000
         path = masked/stack.GRID
         data.to_csv(path, sep="\t", index=False)
         tmrca = dict(inputs=dict(chromosomes=dict.fromkeys(map(str, stack.CHROMS)), popped_inputs={},
@@ -57,3 +60,12 @@ def test_six_stacks_include_unannotated_and_offscale_windows(tmp_path, monkeypat
     assert stats.valid_windows.eq(len(chrom)-1).all()
     monkeypatch.setattr(stack, "load_grid", lambda *_: pytest.fail("reread on cache hit"))
     main()
+    monkeypatch.setattr(sys, "argv", ["plot","--stacked-peak-genes","--popped-panel","--sv-panel","unused",
+                                     "--output", str(tmp_path), "--source","unused"])
+    main()
+    peaks = pd.read_csv(output/"peaks_above_p99.tsv", sep="\t")
+    first = peaks.loc[peaks["rank"].eq(1)]
+    assert first.population.tolist() == list(stack.POPS)
+    assert first.peak_position_1based.eq(135460001).all() and first.peak_percent.eq(25).all()
+    eur = first.loc[first.population.eq("EUR")].iloc[0]
+    assert "ZRANB3" in eur.peak_window_genes.split("|") and eur.prior_locus_label == "LCT"

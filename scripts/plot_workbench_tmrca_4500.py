@@ -355,6 +355,8 @@ def main():
     panels.add_argument("--popped-panel", action="store_true",
                         help="Use original popped BCFs, with --sv-panel pointing to a local BCF cache")
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--stacked-peak-genes", action="store_true",
+                      help="Report RefSeq genes at peaks above each stacked panel's saved 99th percentile")
     mode.add_argument("--sv-allele-heatmap", action="store_true",
                       help="Count each observed popped SV allele at the TMRCA stride containing its start")
     mode.add_argument("--stack-manhattans", action="store_true",
@@ -380,8 +382,8 @@ def main():
     args = parser.parse_args()
     if args.sv_allele_heatmap and not args.popped_panel:
         parser.error("--sv-allele-heatmap requires --popped-panel")
-    if args.stack_manhattans and (not args.popped_panel or (args.populations and set(args.populations) != set(POPS))):
-        parser.error("--stack-manhattans uses the original popped panel and all six named populations")
+    if (args.stack_manhattans or args.stacked_peak_genes) and (not args.popped_panel or (args.populations and set(args.populations) != set(POPS))):
+        parser.error("Stacked Manhattan analyses use the original popped panel and all six named populations")
     if args.sv_af_histogram and not (args.merged_panel or args.popped_panel):
         parser.error("--sv-af-histogram requires --merged-panel or --popped-panel")
     if args.reuse_merged_decodes and not args.popped_panel:
@@ -390,7 +392,7 @@ def main():
         parser.error("--annotate-peaks requires --cluster-cutoff")
     if args.popped_panel and not args.sv_panel:
         parser.error("--popped-panel requires --sv-panel with the local BCF cache directory")
-    if args.popped_panel and args.cluster_cutoff is None and not (args.redecode_4500 or args.plot_completed or args.replot_sv or args.pli_only or args.replot_5pct or args.sv_af_histogram or args.stack_manhattans or args.sv_allele_heatmap):
+    if args.popped_panel and args.cluster_cutoff is None and not (args.redecode_4500 or args.plot_completed or args.replot_sv or args.pli_only or args.replot_5pct or args.sv_af_histogram or args.stack_manhattans or args.stacked_peak_genes or args.sv_allele_heatmap):
         parser.error("Use --redecode-4500 to prepare popped decodes or select a cached plotting mode")
     cloud = args.source.startswith("gs://")
     args.project_args = ["--billing-project", args.billing_project] if args.billing_project else []
@@ -404,6 +406,10 @@ def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
                         handlers=[logging.FileHandler(args.output / "run.log"), logging.StreamHandler()])
     logging.getLogger("fontTools").setLevel(logging.WARNING)
+    if args.stacked_peak_genes:
+        from tmrca_cluster_report import stacked_peak_genes
+        stacked_peak_genes(args.output, args.threads)
+        return
     if args.sv_allele_heatmap:
         from tmrca_allele_heatmap import run
         run(args.output, args.populations or POPS, args.threads)
