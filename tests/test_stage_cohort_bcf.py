@@ -50,10 +50,16 @@ if (root/"expect-overlap").exists():
             time.sleep(0.1)
 if args[:2] == ["objects", "describe"]:
     describe(path(args[2]))
+elif args[0] == "cat":
+    assert args[1] == "--range=12345-" and args[2].endswith("#123")
+    sys.stdout.buffer.write(payload(args[2])[12345:])
 elif args[0] == "cp":
     src, dst = args[-2:]
     data = payload(src)
     if dst == "-":
+        if (root/"expect-overlap").exists() and src.endswith((".chr1.bcf#123", "_0.chr1.vcf.gz#123")):
+            sys.stdout.buffer.write(data[:12345])
+            sys.exit("ERROR: (gcloud.storage.cp) Connection broken: IncompleteRead")
         sys.stdout.buffer.write(data)
     else:
         p = path(dst)
@@ -126,6 +132,8 @@ class StageCohort(unittest.TestCase):
                     if waiter.poll() is None:
                         waiter.terminate()
             self.assertEqual(run.returncode, 0, run.stderr)
+            # BCF and VCF.gz both recover once during summarization and once during merging.
+            self.assertEqual(run.stderr.count("Recovered and verified"), 4, run.stderr)
             for chrom in (1, 2):
                 receipt = json.loads((objects/stage.DEST[5:]/f"chr{chrom}.complete.json").read_text())
                 self.assertEqual((receipt["samples"], receipt["records"]), (100001, 1))

@@ -77,28 +77,53 @@ def inventory(chrom, project):
 
 
 def stream_object(meta, project, dest):
+    """Resume a short cloud read without closing or replaying the decoder's input."""
     source = f"{meta['uri']}#{meta['generation']}"
-    cmd = storage_command(project) + ["cp", "--do-not-decompress", source, "-"]
     size = 0
     digest = google_crc32c.Checksum()
     tail = b""
-    with subprocess.Popen(cmd, stdout=subprocess.PIPE) as transfer:
-        try:
-            with transfer.stdout as pipe:
-                while chunk := pipe.read(2**20):
-                    size += len(chunk)
-                    if size > meta["size"]:
-                        raise ValueError(f"Excess bytes copying {source}")
-                    dest.write(chunk)
-                    digest.update(chunk)
-                    tail = (tail + chunk)[-28:] if len(chunk) < 28 else chunk[-28:]
-        except BaseException:
-            transfer.kill()
-            raise
-        if transfer.wait():
-            raise subprocess.CalledProcessError(transfer.returncode, cmd)
+    retries = stalled = 0
+    while True:
+        offset = size
+        # Count compressed bytes actually forwarded. The IncompleteRead message
+        # can refer to just one HTTP response inside the CLI transfer.
+        if offset:
+            cmd = storage_command(project) + ["cat", f"--range={offset}-", source]
+        else:
+            cmd = storage_command(project) + ["cp", "--do-not-decompress", source, "-"]
+        with subprocess.Popen(cmd, stdout=subprocess.PIPE) as transfer:
+            try:
+                with transfer.stdout as pipe:
+                    while chunk := pipe.read(2**20):
+                        if size + len(chunk) > meta["size"]:
+                            raise ValueError(f"Excess bytes copying {source}")
+                        if dest.write(chunk) != len(chunk):
+                            raise OSError(f"Short write to decoder for {source}")
+                        size += len(chunk)
+                        digest.update(chunk)
+                        tail = (tail + chunk)[-28:] if len(chunk) < 28 else chunk[-28:]
+            except BaseException:
+                transfer.kill()
+                raise
+            status = transfer.wait()
+        if size == meta["size"]:
+            if status:
+                raise subprocess.CalledProcessError(status, cmd)
+            break
+        if size - offset >= 2**20:
+            stalled = 0
+        if stalled >= 6 or retries >= 64:
+            raise OSError(f"Download retries exhausted for {source} at {size}/{meta['size']} bytes, exit {status}")
+        delay = min(60, 2 << stalled)
+        retries += 1
+        stalled += 1
+        logging.warning("Short download %s: exit %d, retry %d from byte %d/%d in %ds",
+                        source, status, retries, size, meta["size"], delay)
+        time.sleep(delay)
     if size != meta["size"] or base64.b64encode(digest.digest()).decode() != meta["crc32c"] or tail != BGZF_EOF:
         raise ValueError(f"Size, CRC32C or BGZF EOF validation failed for {source}")
+    if retries:
+        logging.warning("Recovered and verified %s after %d download retries", source, retries)
 
 
 def moments(record, n_samples, gp_type=None):

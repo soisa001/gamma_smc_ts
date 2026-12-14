@@ -2,6 +2,7 @@ import base64
 import contextlib
 import fcntl
 import gzip
+import io
 import json
 import os
 from pathlib import Path
@@ -50,6 +51,47 @@ def fixture(folder, index):
 
 
 class CohortSitesTest(unittest.TestCase):
+    def test_resume_incomplete_read_at_exact_compressed_offset(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data = fixture(root, 0)
+            (root/"object").write_bytes(data)
+            meta = dict(uri="gs://fixture/input.bcf", generation="123", size=len(data),
+                        crc32c=base64.b64encode(google_crc32c.Checksum(data).digest()).decode())
+            cli = root/"gcloud"
+            cli.write_text("""#!/usr/bin/env python3
+from pathlib import Path
+import sys
+data = Path(__file__).with_name("object").read_bytes()
+args = sys.argv[1:]
+source = "gs://fixture/input.bcf#123"
+if args == ["storage", "cp", "--do-not-decompress", source, "-"]:
+    sys.stdout.buffer.write(data[:37])
+    sys.exit("ERROR: (gcloud.storage.cp) Connection broken: IncompleteRead(37 bytes read)")
+if args == ["storage", "cat", "--range=37-", source]:
+    sys.stdout.buffer.write(data[37:-7])
+    sys.exit(0)  # Short success is still a truncated read.
+assert args == ["storage", "cat", f"--range={len(data)-7}-", source], args
+sys.stdout.buffer.write(data[-7:])
+""")
+            cli.chmod(0o700)
+            sink = io.BytesIO()
+            with patch.dict(os.environ, PATH=f"{root}:{os.environ['PATH']}"), patch.object(sites.time, "sleep"):
+                sites.stream_object(meta, None, sink)
+            self.assertEqual(sink.getvalue(), data)
+
+    def test_stalled_download_stops_after_bounded_retries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cli = root/"gcloud"
+            cli.write_text("#!/bin/sh\nexit 1\n")
+            cli.chmod(0o700)
+            meta = dict(uri="gs://fixture/input.bcf", generation="123", size=100, crc32c="unused")
+            with patch.dict(os.environ, PATH=f"{root}:{os.environ['PATH']}"), patch.object(sites.time, "sleep") as sleep:
+                with self.assertRaisesRegex(OSError, "retries exhausted"):
+                    sites.stream_object(meta, None, io.BytesIO())
+            self.assertEqual([call.args[0] for call in sleep.call_args_list], [2, 4, 8, 16, 32, 60])
+
     def test_handoff_leaves_an_unrelated_output_lock_owner_alone(self):
         with tempfile.TemporaryDirectory() as tmp:
             args = SimpleNamespace(out=Path(tmp), workers=8, handoff=True)
