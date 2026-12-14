@@ -471,23 +471,23 @@ def lock_owner(lock):
     return None
 
 
-def interrupt_coordinator(fd):
+def interrupt_coordinator(fd, signum=signal.SIGINT):
     # Linux pidfd_send_signal also accepts an open /proc/PID directory. Keep
     # targeting this descriptor even on Python builds without pidfd bindings.
     send = getattr(signal, "pidfd_send_signal", None)
     if send is not None:
-        send(fd, signal.SIGINT)
+        send(fd, signum)
         return
     libc = ctypes.CDLL(None, use_errno=True)
     send = getattr(libc, "pidfd_send_signal", None)
     if send is not None:
         send.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint]
-        result = send(fd, signal.SIGINT, None, 0)
+        result = send(fd, signum, None, 0)
     elif os.uname().machine in ("x86_64", "aarch64") and ctypes.sizeof(ctypes.c_void_p) == 8:
         # SYS_pidfd_send_signal on the 64-bit Linux x86 and Arm ABIs, for
         # Workbench images with a libc that predates the named wrapper.
         libc.syscall.restype = ctypes.c_long
-        result = libc.syscall(ctypes.c_long(424), fd, int(signal.SIGINT), ctypes.c_void_p(), 0)
+        result = libc.syscall(ctypes.c_long(424), fd, int(signum), ctypes.c_void_p(), 0)
     else:
         raise RuntimeError("No process-descriptor signal binding for this platform")
     if result < 0:
@@ -570,6 +570,7 @@ def main():
                      help="processing slots: up to six batch readers, then extra BCF decompression threads")
     cli.add_argument("--handoff", action="store_true",
                      help="on Linux, drain a running coordinator for this checkout/output before taking over")
+    cli.add_argument("--ready-fd", type=int, help=argparse.SUPPRESS)
     args = cli.parse_args()
     os.umask(0o077)
     args.out = args.out.resolve()
@@ -587,6 +588,14 @@ def main():
         for chrom in dict.fromkeys(args.chromosomes):
             result = run_chrom(args, chrom, membership)
             membership = [result["batches"][label]["sample_digest"] for label in LABELS]
+            if args.ready_fd is not None:
+                try:
+                    os.write(args.ready_fd, bytes([chrom]))
+                except BrokenPipeError:
+                    # An independent merge failure must not discard the remaining sites work.
+                    logging.warning("Merge listener disconnected; continuing sites generation")
+                    os.close(args.ready_fd)
+                    args.ready_fd = None
 
 
 if __name__ == "__main__":

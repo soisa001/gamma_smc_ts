@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -20,7 +21,7 @@ import stage_cohort_bcf as stage
 # Only the cloud transport is replaced. Real BGZF, BCF, HTSlib and the
 # production subprocess pipeline are exercised on the mixed six-file fixture.
 GCLOUD = '''#!/usr/bin/env python3
-import base64, json, sys
+import base64, json, os, sys, time
 from pathlib import Path
 import google_crc32c
 root = Path(__file__).parent / "objects"
@@ -37,6 +38,16 @@ def describe(p):
     print(json.dumps(dict(size=len(data), generation="123", crc32c=base64.b64encode(
         google_crc32c.Checksum(data).digest()).decode())))
 args = sys.argv[2:]
+if (root/"expect-overlap").exists():
+    assert sorted(os.sched_getaffinity(0)) == json.loads((root/"expect-overlap").read_text())
+    if args[0] == "cp" and args[-1] == "-" and ".chr2." in args[-2]:
+        # The second chromosome cannot finish until the first has been
+        # published. This would deadlock under the former wait-for-all rule.
+        deadline = time.monotonic() + 60
+        while not (root/"long-reads-phase-2-imputation-vwb/merged_100001/chr1.complete.json").exists():
+            if time.monotonic() > deadline:
+                sys.exit("first merge did not overlap sites generation")
+            time.sleep(0.1)
 if args[:2] == ["objects", "describe"]:
     describe(path(args[2]))
 elif args[0] == "cp":
@@ -58,6 +69,82 @@ else:
 
 
 class StageCohort(unittest.TestCase):
+    def test_follow_existing_sites_while_an_earlier_chromosome_is_pending(self):
+        with tempfile.TemporaryDirectory() as dirname:
+            root = Path(dirname)
+            args = SimpleNamespace(sites=root)
+            (root/"chr2.complete.json").write_text(json.dumps(dict(method=stage.sites.METHOD, sources=["pinned"])))
+            pending = [1, 2]
+            with (root/".lock").open("a") as lock:
+                stage.fcntl.flock(lock, stage.fcntl.LOCK_EX)
+                with patch.object(stage.sites, "inventory", return_value=["pinned"]):
+                    stream = stage.existing_sites(args, pending, os.sched_getaffinity(0))
+                    self.assertEqual(next(stream), 2)
+                    self.assertEqual(pending, [1])
+            self.assertEqual(list(stream), [])
+
+    def test_combined_launcher_overlaps_and_limits_both_process_trees(self):
+        with tempfile.TemporaryDirectory() as dirname:
+            root = Path(dirname)
+            cli = root/"gcloud"
+            cli.write_text(GCLOUD.replace("/usr/bin/env python3", sys.executable))
+            cli.chmod(0o700)
+            objects = root/"objects"
+            objects.mkdir()
+            cpus = sorted(os.sched_getaffinity(0))[:8]
+            (objects/"expect-overlap").write_text(json.dumps(cpus))
+            for chrom in (1, 2):
+                for i, uri in enumerate(stage.sites.uris(chrom)):
+                    size = stage.sites.EXPECTED[i]
+                    path = objects/uri[5:]
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    raw = root/"input.vcf"
+                    raw.write_text(f"##fileformat=VCFv4.3\n##contig=<ID=chr{chrom},length=10000>\n"
+                                   '##FORMAT=<ID=GP,Number=G,Type=Float,Description="Probabilities">\n'
+                                   "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t"
+                                   + "\t".join(f"s{i}_{j}" for j in range(size))
+                                   + f"\nchr{chrom}\t100\tx\tA\tG\t.\t.\t.\tGP" + "\t0,1,0"*size + "\n")
+                    bcftools.view("-Ob" if i == 0 else "-Oz", "-o", str(path), str(raw), catch_stdout=False)
+            cmd = [sys.executable, stage.__file__, "--run-sites", "--cpus", "8", "--sites", str(root/"sites"),
+                   "--work", str(root/"work"), "--chromosomes", "1", "2"]
+            env = dict(os.environ, PATH=f"{root}:{os.environ['PATH']}", OPENBLAS_NUM_THREADS="1")
+            # Exercise a running wait-only launcher from the previous notebook cell.
+            waiter_cmd = [*cmd[:2], "--wait", *cmd[3:]]
+            with subprocess.Popen(waiter_cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                  text=True) as waiter:
+                try:
+                    deadline = time.monotonic() + 60
+                    log = root/"work"/"run.log"
+                    while not (log.exists() and "Waiting for the next sites receipt" in log.read_text()):
+                        if waiter.poll() is not None or time.monotonic() > deadline:
+                            self.fail("wait-only launcher did not start")
+                        time.sleep(.1)
+                    run = subprocess.run([*cmd, "--replace-idle-waiter"], env=env, capture_output=True,
+                                         text=True, timeout=120)
+                    self.assertIsNotNone(waiter.poll(), run.stderr)
+                finally:
+                    if waiter.poll() is None:
+                        waiter.terminate()
+            self.assertEqual(run.returncode, 0, run.stderr)
+            for chrom in (1, 2):
+                receipt = json.loads((objects/stage.DEST[5:]/f"chr{chrom}.complete.json").read_text())
+                self.assertEqual((receipt["samples"], receipt["records"]), (100001, 1))
+            run = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=60)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertEqual(run.stderr.count("reusing verified staged BCF"), 2, run.stderr)
+            self.assertEqual(run.stderr.count("reusing verified sites VCF"), 2, run.stderr)
+
+    def test_wait_skips_earlier_unfinished_chromosomes(self):
+        with tempfile.TemporaryDirectory() as dirname:
+            root = Path(dirname)
+            args = SimpleNamespace(sites=root, chromosomes=[22, 1, 2], wait=True)
+            (root/"chr2.complete.json").touch()
+            stream = stage.ready_sites(args)
+            self.assertEqual(next(stream), 2)
+            (root/"chr1.complete.json").touch()
+            (root/"chr22.complete.json").touch()
+            self.assertEqual(list(stream), [22, 1])
+
     def test_full_sample_width(self):
         with tempfile.TemporaryDirectory() as dirname, ExitStack() as stack:
             root = Path(dirname)

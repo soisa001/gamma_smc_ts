@@ -332,39 +332,180 @@ def stage(args, chrom, order):
     return done["order_sha256"]
 
 
+def limit_cpus(budget):
+    # Affinity is inherited by the sites coordinator, HTSlib, decoders, and
+    # gcloud. Both phases can use spare CPUs when the other is waiting for I/O.
+    cpus = set(sorted(os.sched_getaffinity(0))[:budget])
+    for task in Path("/proc/self/task").iterdir():
+        try:
+            os.sched_setaffinity(int(task.name), cpus)
+        except ProcessLookupError:
+            continue
+    return cpus
+
+
+def sites_active(lock):
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    fcntl.flock(lock, fcntl.LOCK_UN)
+    return False
+
+
+def existing_sites(args, pending, cpus):
+    """Follow an already running sites job without interrupting its current batch."""
+    with (args.sites/".lock").open("a") as lock:
+        if not sites_active(lock):
+            return
+        pid = sites.lock_owner(lock)
+        try:
+            fits = pid is not None and os.sched_getaffinity(pid) <= cpus
+        except ProcessLookupError:
+            return
+        if not fits:
+            logging.info("Waiting for the existing sites lock before taking over within the CPU limit")
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            return
+        logging.info("Following active sites PID %d on shared CPUs %s", pid, sorted(cpus))
+        checked = {}
+        while pending and sites_active(lock):
+            for chrom in list(pending):
+                receipt = args.sites/f"chr{chrom}.complete.json"
+                if not receipt.exists():
+                    continue
+                version = receipt.stat().st_mtime_ns
+                if checked.get(chrom) == version:
+                    continue
+                checked[chrom] = version
+                # A receipt left over from an older run can still be present
+                # while that chromosome is being rebuilt.
+                data = sites.cached_manifest(receipt)
+                if data.get("method") == sites.METHOD and data.get("sources") == sites.inventory(chrom, None):
+                    pending.remove(chrom)
+                    yield chrom
+                    break
+            else:
+                time.sleep(5)
+
+
+def produce_sites(args, cpus):
+    pending = list(args.chromosomes)
+    yield from existing_sites(args, pending, cpus)
+    if not pending:
+        return
+    # Validate cached chromosomes first, even if a chromosome earlier in the
+    # requested order needs hours of new GP decoding.
+    pending.sort(key=lambda c: not (args.sites/f"chr{c}.complete.json").is_file())
+    read_fd, write_fd = os.pipe()
+    with os.fdopen(read_fd, "rb", buffering=0) as ready:
+        with os.fdopen(write_fd, "wb") as writer:
+            cmd = [sys.executable, sites.__file__, "--out", str(args.sites),
+                   "--threads", str(len(cpus)), "--ready-fd", str(writer.fileno()),
+                   "--chromosomes", *map(str, pending)]
+            logging.info("Starting sites worker for %s", pending)
+            worker = subprocess.Popen(cmd, pass_fds=(writer.fileno(),))
+        # A pipe holds all 22 notifications even while a large BCF is being
+        # written. run_chrom signals only after verification and atomic commit.
+        while event := ready.read(1):
+            chrom = event[0]
+            pending.remove(chrom)
+            yield chrom
+        if worker.wait() or pending:
+            raise RuntimeError(f"Sites worker exited with status {worker.returncode}, unfinished: {pending}")
+
+
+def ready_sites(args):
+    pending = list(args.chromosomes)
+    while pending:
+        for chrom in list(pending):
+            if (args.sites/f"chr{chrom}.complete.json").is_file():
+                pending.remove(chrom)
+                yield chrom
+                break
+        else:
+            if not args.wait:
+                raise FileNotFoundError(f"Missing sites receipts for chromosomes {pending}")
+            logging.info("Waiting for the next sites receipt, outstanding %s", pending)
+            while not any((args.sites/f"chr{c}.complete.json").is_file() for c in pending):
+                time.sleep(5)
+
+
+def take_over_waiter(lock, args, parser):
+    """Retire only the former all-chromosome waiter from the same checkout."""
+    pid = sites.lock_owner(lock)
+    if not pid:
+        return False
+    try:
+        fd = os.open(f"/proc/{pid}", os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            proc = Path(f"/proc/self/fd/{fd}")
+            argv = os.fsdecode((proc/"cmdline").read_bytes()).rstrip("\0").split("\0")
+            if (len(argv) < 3 or (proc/"cwd"/argv[1]).resolve() != Path(__file__).resolve()
+                    or "--wait" not in argv or "--run-sites" in argv):
+                return False
+            old = parser.parse_args(argv[2:])
+            if ((proc/"cwd"/old.work).resolve() != args.work or (proc/"cwd"/old.sites).resolve() != args.sites
+                    or set(old.chromosomes) != set(args.chromosomes)
+                    or not any(not (args.sites/f"chr{c}.complete.json").exists() for c in old.chromosomes)):
+                return False
+            # The original waiter has no child processes until all receipts exist.
+            if (proc/"task"/str(pid)/"children").read_text().strip() or sites.lock_owner(lock) != pid:
+                return False
+            logging.info("Replacing the previous idle --wait process PID %d", pid)
+            sites.interrupt_coordinator(fd, signal.SIGTERM)
+        finally:
+            os.close(fd)
+    except (FileNotFoundError, ProcessLookupError):
+        pass
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    return True
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sites", type=Path, required=True)
     parser.add_argument("--work", type=Path, required=True)
     parser.add_argument("--chromosomes", type=int, nargs="+", choices=range(1, 23), default=[22, *range(1, 22)])
     parser.add_argument("--compression-threads", type=int, default=2, choices=range(1, 9))
-    parser.add_argument("--wait", action="store_true", help="Wait for all requested chromosome sites receipts before merging")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--wait", action="store_true", help="Merge each available chromosome as its sites receipt appears")
+    mode.add_argument("--run-sites", action="store_true", help="Run or follow the sites job and merge as chromosomes finish")
+    parser.add_argument("--cpus", type=int, choices=range(1, 9), default=8, help="Shared Linux CPU limit for both stages")
+    parser.add_argument("--replace-idle-waiter", action="store_true", help="Take over a previous idle all-sites waiter")
     args = parser.parse_args()
+    args.chromosomes = list(dict.fromkeys(args.chromosomes))
+    args.sites = args.sites.resolve()
+    args.work = args.work.resolve()
+    if args.sites == args.work:
+        parser.error("--work and --sites need separate directories")
+    os.umask(0o077)
+    cpus = limit_cpus(args.cpus)
+    if args.run_sites:
+        args.sites.mkdir(parents=True, exist_ok=True)
     def stop(signum, frame):
         raise SystemExit(128 + signum)
     signal.signal(signal.SIGTERM, stop)
     args.work.mkdir(parents=True, exist_ok=True)
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s",
-                        handlers=[logging.FileHandler(args.work/"run.log"), logging.StreamHandler()])
     with (args.work/".lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            logging.info("A staging worker already owns %s", args.work)
-            return
+            if not (args.run_sites and args.replace_idle_waiter and take_over_waiter(lock, args, parser)):
+                print(f"A staging worker already owns {args.work}", flush=True)
+                return
+        # The extension build can reset the root logger. Configure it afterwards
+        # so progress and completion messages reach run.log on a cold start.
+        native()
+        logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", force=True,
+                            handlers=[logging.FileHandler(args.work/"run.log"), logging.StreamHandler()])
         logging.info("Method %s, pysam %s, Python %s, destination %s, settings %s",
                      METHOD, pysam.__version__, sys.version.split()[0], DEST, vars(args))
-        native()
-        last = None
-        while missing := [c for c in args.chromosomes if not (args.sites/f"chr{c}.complete.json").is_file()]:
-            if not args.wait:
-                raise FileNotFoundError(f"Waiting on sites receipts for chromosomes {missing}")
-            if missing != last:
-                logging.info("Waiting on sites receipts for chromosomes %s", missing)
-                last = missing
-            time.sleep(60)
+        logging.info("Shared CPU limit %d, logical CPUs %s", len(cpus), sorted(cpus))
+        ready = produce_sites(args, cpus) if args.run_sites else ready_sites(args)
         order = None
-        for chrom in args.chromosomes:
+        for chrom in ready:
+            logging.info("chr%d sites ready, starting genotype stage", chrom)
             order = stage(args, chrom, order)
         logging.info("All requested BCFs staged and verified")
 
