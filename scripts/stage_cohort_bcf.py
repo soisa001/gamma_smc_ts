@@ -89,6 +89,30 @@ def merged_header(template, readers, batches):
     return header, sizes, order.hexdigest()
 
 
+def aligned_groups(source, template, contig, extension):
+    for pos, records in groupby(source, key=lambda item: item[0]):
+        alleles = defaultdict(list)
+        for _, i, row in records:
+            alleles[row[1], row[2]].append((i, row))
+        for (_, alt), rows in alleles.items():
+            for group in sites.partition(rows, alt):
+                site = next(template, None)
+                if site is None or site.contig != contig:
+                    raise ValueError(f"Missing template record at {contig}:{pos}")
+                ref = group[0][1][1]
+                ids = dict.fromkeys(v for _, row in group for v in row[3].split(";") if v != ".")
+                attrs = []
+                for j in range(len(sites.TAGS)):
+                    values = {r[4][j] for _, r in group} - {"."}
+                    if len(values) > 1:
+                        raise ValueError(f"Conflicting {sites.TAGS[j]} at {contig}:{pos}")
+                    attrs.append(next(iter(values), "."))
+                if (metadata(site, extension) != [pos, ref, alt, ";".join(ids) or ".", attrs]
+                        or site.info["N_BATCH"] != len(group)):
+                    raise ValueError(f"Source groups and sites template disagree at {contig}:{pos}")
+                yield site, group
+
+
 def merge(readers, template, receipt, output, index, threads, previous_order=None):
     extension = native()
     batches = receipt["batches"]
@@ -105,34 +129,15 @@ def merge(readers, template, receipt, output, index, threads, previous_order=Non
     index_name = os.fsencode(index)  # HTSlib borrows this buffer until finish_index.
     with pysam.VariantFile(output, "wb", header=header, threads=threads) as out:
         extension.start_index(out, index_name)
-        for pos, records in groupby(source, key=lambda item: item[0]):
-            alleles = defaultdict(list)
-            for _, i, row in records:
-                alleles[row[1], row[2]].append((i, row))
-            for (_, alt), rows in alleles.items():
-                for group in sites.partition(rows, alt):
-                    site = next(template, None)
-                    if site is None or site.contig != contig:
-                        raise ValueError(f"Missing template record at {contig}:{pos}")
-                    ref = group[0][1][1]
-                    ids = dict.fromkeys(v for _, row in group for v in row[3].split(";") if v != ".")
-                    attrs = []
-                    for j in range(len(sites.TAGS)):
-                        values = {r[4][j] for _, r in group} - {"."}
-                        if len(values) > 1:
-                            raise ValueError(f"Conflicting {sites.TAGS[j]} at {contig}:{pos}")
-                        attrs.append(next(iter(values), "."))
-                    if (metadata(site, extension) != [pos, ref, alt, ";".join(ids) or ".", attrs]
-                            or site.info["N_BATCH"] != len(group)):
-                        raise ValueError(f"Source groups and sites template disagree at {contig}:{pos}")
-                    blocks = [None] * len(readers)
-                    for i, row in group:
-                        blocks[i] = row[5]
-                    out.write(extension.attach(site, out.header, blocks, sizes, total))
-                    count += 1
-                    observed[len(group)] += 1
-                    if count % 10000 == 0:
-                        logging.info("%s merged %d records through POS %d", contig, count, pos)
+        for site, group in aligned_groups(source, template, contig, extension):
+            blocks = [None] * len(readers)
+            for i, row in group:
+                blocks[i] = row[5]
+            out.write(extension.attach(site, out.header, blocks, sizes, total))
+            count += 1
+            observed[len(group)] += 1
+            if count % 10000 == 0:
+                logging.info("%s merged %d records through POS %d", contig, count, site.pos)
         if next(template, None) is not None or counts != [batches[k]["records"] for k in sites.LABELS]:
             raise ValueError("Sites or source records left unaccounted for")
         if dict(observed) != {int(k): v for k, v in receipt["sites_by_n_batch"].items()}:
@@ -267,7 +272,7 @@ def build(work, pending, template_path, receipt, threads, order):
     return dict(pending=pending, bcf=json.loads(stamp.read_text()), index=file_meta(idx), **stats)
 
 
-def stage(args, chrom, order):
+def stage_inputs(args, chrom):
     stem = f"chr{chrom}"
     work = args.work/stem
     work.mkdir(exist_ok=True)
@@ -284,6 +289,10 @@ def stage(args, chrom, order):
                sample_digests=[batches[k]["sample_digest"] for k in sites.LABELS])
     uri = f"{DEST}/cohort_100001.{stem}.bcf"
     marker = f"{DEST}/{stem}.complete.json"
+    return work, receipt, template, key, uri, marker
+
+
+def published(work, receipt, key, uri, marker, order):
     old = describe(marker, optional=True)
     if old:
         done = remote_json(marker, old)
@@ -293,8 +302,17 @@ def stage(args, chrom, order):
         for target in (uri, uri+".csi"):
             verify(describe(target), done["objects"][target])
         cleanup_pending(work, uri)
-        logging.info("%s reusing verified staged BCF and CSI", stem)
+        logging.info("%s reusing verified staged BCF and CSI", work.name)
         return done["order_sha256"]
+    return None
+
+
+def stage(args, chrom, order):
+    work, receipt, template, key, uri, marker = stage_inputs(args, chrom)
+    stem = work.name
+    prior = published(work, receipt, key, uri, marker, order)
+    if prior:
+        return prior
     ready = sites.cached_manifest(work/"ready.json")
     idx = work/"output.csi"
     reusable = ready.get("inputs") == key and idx.exists() and file_meta(idx) == ready.get("index")

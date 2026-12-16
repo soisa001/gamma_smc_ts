@@ -2,6 +2,7 @@ from contextlib import ExitStack
 import hashlib
 import json
 import os
+import random
 from pathlib import Path
 import subprocess
 import sys
@@ -16,6 +17,7 @@ from pysam import bcftools
 
 from test_cohort_gp_sites import fixture
 import stage_cohort_bcf as stage
+import checkpoint_cohort_bcf as checkpoint
 
 
 # Only the cloud transport is replaced. Real BGZF, BCF, HTSlib and the
@@ -51,8 +53,15 @@ if (root/"expect-overlap").exists():
 if args[:2] == ["objects", "describe"]:
     describe(path(args[2]))
 elif args[0] == "cat":
-    assert args[1] == "--range=12345-" and args[2].endswith("#123")
-    sys.stdout.buffer.write(payload(args[2])[12345:])
+    assert args[2].endswith("#123")
+    lo, hi = args[1].removeprefix("--range=").split("-")
+    sys.stdout.buffer.write(payload(args[2])[int(lo):int(hi)+1 if hi else None])
+elif args[:2] == ["objects", "compose"]:
+    assert args[2] == "--if-generation-match=0"
+    assert all(s.endswith("#123") for s in args[3:-1])
+    with path(args[-1]).open("xb") as f:
+        for source in args[3:-1]:
+            f.write(payload(source))
 elif args[0] == "cp":
     src, dst = args[-2:]
     data = payload(src)
@@ -62,12 +71,15 @@ elif args[0] == "cp":
             sys.exit("ERROR: (gcloud.storage.cp) Connection broken: IncompleteRead")
         sys.stdout.buffer.write(data)
     else:
+        if not dst.startswith("gs://"):
+            Path(dst).write_bytes(data)
+            sys.exit(0)
         p = path(dst)
         assert "--if-generation-match=0" in args and not p.exists()
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_bytes(data)
 elif args[0] == "rm":
-    assert "/_pending/" in args[1] and args[1].endswith("#123")
+    assert ("/_pending/" in args[1] or "/_checkpoints/" in args[1]) and args[1].endswith("#123")
     path(args[1]).unlink()
 else:
     raise ValueError(args)
@@ -75,6 +87,106 @@ else:
 
 
 class StageCohort(unittest.TestCase):
+    def test_resume_large_record_on_real_window_boundary(self):
+        with tempfile.TemporaryDirectory() as dirname, ExitStack() as stack:
+            root = Path(dirname)
+            cli = root/"gcloud"
+            cli.write_text(GCLOUD.replace("/usr/bin/env python3", sys.executable))
+            cli.chmod(0o700)
+            stack.enter_context(patch.dict(os.environ, PATH=f"{root}:{os.environ['PATH']}"))
+            rng = random.Random(20261216)
+            order = hashlib.sha256()
+            positions = [19_999_990, 19_999_999, 20_000_000, 20_000_001, 20_000_002, 40_000_001]
+            for i, uri in enumerate(stage.sites.uris(1)):
+                obj = root/"objects"/uri[5:]
+                obj.parent.mkdir(parents=True, exist_ok=True)
+                raw = root/"input.vcf"
+                names = [f"sample_{i}_{j}" for j in range(stage.sites.EXPECTED[i])]
+                order.update(b"".join(hashlib.sha256(n.encode()).digest() for n in names))
+                with raw.open("w") as f:
+                    f.write("##fileformat=VCFv4.3\n##contig=<ID=chr1,length=100000000>\n"
+                            '##FORMAT=<ID=GT,Number=1,Type=String,Description="GT">\n'
+                            '##FORMAT=<ID=GP,Number=G,Type=Float,Description="GP">\n'
+                            '##FORMAT=<ID=DS,Number=1,Type=Float,Description="DS">\n')
+                    print("#CHROM","POS","ID","REF","ALT","QUAL","FILTER","INFO","FORMAT",*names,sep="\t",file=f)
+                    for pos in positions:
+                        calls = [f"0|1:{p:.6f},{1-p:.6f},0:{1-p:.6f}" for p in (rng.random() for _ in names)]
+                        print("chr1",pos,"x","A","T",".",".",".","GT:GP:DS",*calls,sep="\t",file=f)
+                bcftools.view("-Ob" if i == 0 else "-Oz", "-o", str(obj), str(raw), catch_stdout=False)
+            args = SimpleNamespace(work=root, sites=root, out=root, reserve_bytes=0,
+                                   project=None, workers=6, compression_threads=5)
+            stage.sites.run_chrom(args, 1)
+            save = checkpoint.save_part
+            def interrupt(prefix, work, part):
+                save(prefix, work, part)
+                self.assertEqual(part["records"], 3)
+                self.assertGreater(part["cursors"][0]["offset"] >> 16, 2**20)
+                raise OSError("interrupted after 20 Mb")
+            with patch.object(checkpoint, "save_part", side_effect=interrupt):
+                with self.assertRaisesRegex(OSError, "interrupted after"):
+                    checkpoint.checkpoint_chrom(args, 1, order.hexdigest())
+            checkpoint.checkpoint_chrom(args, 1, order.hexdigest())
+            dest = root/"objects"/stage.DEST[5:]/"cohort_100001.chr1.bcf"
+            with pysam.VariantFile(dest) as f:
+                self.assertEqual(len(f.header.samples), 100001)
+                self.assertEqual([r.pos for r in f], positions)
+                for pos in positions:
+                    row, = f.fetch("chr1", pos-1, pos)
+                    self.assertEqual(row.pos, pos)
+                    self.assertEqual(row.samples[100000]["GT"], (0, 1))
+                    self.assertTrue(row.samples[100000].phased)
+
+    def test_checkpoint_restart_compose_and_cleanup(self):
+        with tempfile.TemporaryDirectory() as dirname, ExitStack() as stack:
+            root = Path(dirname)
+            cli = root/"gcloud"
+            cli.write_text(GCLOUD.replace("/usr/bin/env python3", sys.executable))
+            cli.chmod(0o700)
+            stack.enter_context(patch.dict(os.environ, PATH=f"{root}:{os.environ['PATH']}"))
+            stack.enter_context(patch.object(stage.sites, "EXPECTED", [1]*6))
+            stack.enter_context(patch.object(checkpoint, "WINDOW", 10))
+            order = hashlib.sha256()
+            for i, uri in enumerate(stage.sites.uris(1)):
+                obj = root/"objects"/uri[5:]
+                obj.parent.mkdir(parents=True, exist_ok=True)
+                obj.write_bytes(fixture(root, i))
+                order.update(hashlib.sha256(f"s{i}".encode()).digest())
+            args = SimpleNamespace(work=root, sites=root, out=root, reserve_bytes=0,
+                                   project=None, workers=6, compression_threads=5)
+            stage.sites.run_chrom(args, 1)
+            bucket = root/"objects"/stage.DEST[5:]
+            save = checkpoint.save_part
+            def interrupt(prefix, work, part):
+                save(prefix, work, part)
+                raise OSError("interruption")
+            with patch.object(checkpoint, "save_part", side_effect=interrupt):
+                with self.assertRaisesRegex(OSError, "interruption"):
+                    checkpoint.checkpoint_chrom(args, 1, order.hexdigest())
+            self.assertFalse((bucket/"chr1.complete.json").exists())
+            self.assertEqual(len(list(bucket.rglob("*.bgzf"))), 1)
+            (root/"chr1"/"latest.json").unlink()
+            publish = stage.publish
+            def fail_upload(source, uri, expected):
+                if uri.endswith("part-03.offsets"):
+                    raise OSError("interrupted offset upload")
+                return publish(source, uri, expected)
+            with patch.object(stage, "publish", side_effect=fail_upload):
+                with self.assertRaisesRegex(OSError, "interrupted offset"):
+                    checkpoint.checkpoint_chrom(args, 1, order.hexdigest())
+            self.assertTrue((root/"chr1"/"upload-ready.json").is_file())
+            with patch.object(checkpoint, "write_windows", side_effect=AssertionError("unexpected rebuild")):
+                checkpoint.checkpoint_chrom(args, 1, order.hexdigest())
+            done = json.loads((bucket/"chr1.complete.json").read_text())
+            self.assertEqual((done["fragments"], done["records"]), (4, 5))
+            self.assertFalse(any(p.is_file() for p in (bucket/"_checkpoints").rglob("*")))
+            with pysam.VariantFile(bucket/"cohort_100001.chr1.bcf") as f:
+                self.assertEqual([r.id for r in f], ["del_A","del_B","ins","tri","unique"])
+                self.assertEqual([r.id for r in f.fetch("chr1", 249, 250)], ["del_B"])
+                self.assertEqual([r.id for r in f.fetch("chr1", 129, 130) if r.pos == 130], ["unique"])
+                row = next(r for r in f.fetch("chr1", 119, 120) if r.pos == 120)
+                self.assertEqual(row.samples["s3"]["GP"], (0, 0, 0, 0, 1, 0))
+            checkpoint.checkpoint_chrom(args, 1, order.hexdigest())
+
     def test_follow_existing_sites_while_an_earlier_chromosome_is_pending(self):
         with tempfile.TemporaryDirectory() as dirname:
             root = Path(dirname)

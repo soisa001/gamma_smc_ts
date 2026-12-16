@@ -76,11 +76,14 @@ def inventory(chrom, project):
     return sources
 
 
-def stream_object(meta, project, dest):
+def stream_object(meta, project, dest, *, start=0, crc=0, skip=0, journal=None):
     """Resume a short cloud read without closing or replaying the decoder's input."""
     source = f"{meta['uri']}#{meta['generation']}"
-    size = 0
-    digest = google_crc32c.Checksum()
+    size = start
+    if start < 0 or start >= meta["size"] or not 0 <= skip < 2**20:
+        raise ValueError("Invalid compressed stream checkpoint")
+    if journal is not None:
+        journal.write(crc.to_bytes(4, "little"))
     tail = b""
     retries = stalled = 0
     while True:
@@ -94,13 +97,17 @@ def stream_object(meta, project, dest):
         with subprocess.Popen(cmd, stdout=subprocess.PIPE) as transfer:
             try:
                 with transfer.stdout as pipe:
-                    while chunk := pipe.read(2**20):
+                    while chunk := pipe.read(2**20 - size % (2**20)):
                         if size + len(chunk) > meta["size"]:
                             raise ValueError(f"Excess bytes copying {source}")
-                        if dest.write(chunk) != len(chunk):
+                        payload = chunk[skip:]
+                        skip -= len(chunk) - len(payload)
+                        if payload and dest.write(payload) != len(payload):
                             raise OSError(f"Short write to decoder for {source}")
                         size += len(chunk)
-                        digest.update(chunk)
+                        crc = google_crc32c.extend(crc, chunk)
+                        if journal is not None and size % (2**20) == 0:
+                            journal.write(crc.to_bytes(4, "little"))
                         tail = (tail + chunk)[-28:] if len(chunk) < 28 else chunk[-28:]
             except BaseException:
                 transfer.kill()
@@ -120,7 +127,7 @@ def stream_object(meta, project, dest):
         logging.warning("Short download %s: exit %d, retry %d from byte %d/%d in %ds",
                         source, status, retries, size, meta["size"], delay)
         time.sleep(delay)
-    if size != meta["size"] or base64.b64encode(digest.digest()).decode() != meta["crc32c"] or tail != BGZF_EOF:
+    if size != meta["size"] or skip or base64.b64encode(crc.to_bytes(4, "big")).decode() != meta["crc32c"] or tail != BGZF_EOF:
         raise ValueError(f"Size, CRC32C or BGZF EOF validation failed for {source}")
     if retries:
         logging.warning("Recovered and verified %s after %d download retries", source, retries)
