@@ -2,7 +2,7 @@
 from libc.stdlib cimport free
 from libc.stdint cimport uint32_t, uint64_t
 from cpython.bytes cimport PyBytes_FromStringAndSize
-from pysam.libcbcf cimport VariantFile, VariantRecord, VariantHeader
+from pysam.libcbcf cimport VariantFile, VariantRecord, VariantHeader, BaseIterator
 from pysam.libchtslib cimport (
     BCF_HT_INT, BCF_HT_REAL, BCF_HT_STR, bcf_get_format_values, bcf_update_format,
     bcf_hdr_write, bcf_idx_init, bcf_idx_save, bcf_float_missing, bcf_float_vector_end,
@@ -13,6 +13,13 @@ from pysam.libchtslib cimport (
     hts_idx_save_as, HTS_FMT_CSI,
 )
 import numpy as np
+
+
+def indexed_spans(BaseIterator query):
+    """Copy HTSlib's virtual chunks before the iterator seeks into the data file."""
+    if query.iter == NULL:
+        raise ValueError("Could not query input index")
+    return [(query.iter.off[i].u, query.iter.off[i].v) for i in range(query.iter.n_off)]
 
 
 def stream_offset(VariantFile reader):

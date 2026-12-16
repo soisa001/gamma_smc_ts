@@ -350,22 +350,32 @@ def finish(work, receipt, key, order, uri, marker, prefix, parts):
     logging.info("Published %s; %d samples, %d records, %d BCF bytes", marker, done["samples"], count, data["size"])
 
 
-def checkpoint_chrom(args, chrom, order):
-    work, receipt, template, key, uri, marker = stage.stage_inputs(args, chrom)
+def checkpoint_prefix(work, key, order):
     identity = json.dumps([key, order, WINDOW, "bgzf-v1"], sort_keys=True).encode()
-    prefix = f"{stage.DEST}/_checkpoints/{work.name}/{hashlib.sha256(identity).hexdigest()}"
+    return f"{stage.DEST}/_checkpoints/{work.name}/{hashlib.sha256(identity).hexdigest()}"
+
+
+def reuse_chrom(args, chrom, order, work, receipt, key, uri, marker, prefix):
     if stage.published(work, receipt, key, uri, marker, order):
         done = stage.remote_json(marker, stage.describe(marker))
         if done.get("fragments") and sites.cached_manifest(work/"cleaned.json").get("prefix") != prefix:
             cleanup(prefix, work, done["fragments"], key, order)
             sites.write_json(work/"cleaned.json", dict(prefix=prefix))
-        return
+        return True
     ready = sites.cached_manifest(work/"ready.json")
     if (ready.get("inputs") == key and (work/"output.csi").exists()
             and stage.file_meta(work/"output.csi") == ready["index"]
             and (stage.describe(uri, optional=True) or stage.describe(ready["pending"], optional=True) == ready["bcf"])):
         # A complete upload from the former single-stream launcher can still be promoted.
         stage.stage(args, chrom, order)
+        return True
+    return False
+
+
+def checkpoint_chrom(args, chrom, order):
+    work, receipt, template, key, uri, marker = stage.stage_inputs(args, chrom)
+    prefix = checkpoint_prefix(work, key, order)
+    if reuse_chrom(args, chrom, order, work, receipt, key, uri, marker, prefix):
         return
     parts = load_parts(prefix, work, key, order)
     local = sites.cached_manifest(work/"upload-ready.json")
